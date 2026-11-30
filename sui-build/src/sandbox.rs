@@ -1024,11 +1024,18 @@ mod tests {
             let config = SandboxConfig {
                 builder: me.clone(),
                 args: vec!["--exact".into(), "sandbox::tests::builder_probe_child".into(), "--nocapture".into()],
-                env: vec![
+                env: [
                     ("out".to_string(), out.clone()),
                     ("SUI_BUILDER_PROBE".to_string(), "1".to_string()),
                     ("PROBE_BUILD_DIR".to_string(), build_dir.clone()),
-                ],
+                ]
+                .into_iter()
+                .chain(
+                    std::env::var("LD_LIBRARY_PATH")
+                        .ok()
+                        .map(|p| ("LD_LIBRARY_PATH".to_string(), p)),
+                )
+                .collect(),
                 build_dir: build_dir.clone(),
                 output_paths: vec![out.clone()],
                 ..SandboxConfig::default()
