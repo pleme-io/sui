@@ -32,8 +32,7 @@ zstd = { version = "0.13", features = ["zstdmt"] }  # zstdmt: multithreaded enco
 # (env-selected tier / YAML overlay) rather than a recompile. Same version the
 # rest of the workspace already resolves.
 shikumi = "0.1"
-ed25519-dalek = { workspace = true, features = ["rand_core"] }
-rand_core = { version = "0.6", features = ["getrandom"] }
+ed25519-dalek.workspace = true
 base64 = { workspace = true }
 async-trait = { workspace = true }
 bytes = "1"

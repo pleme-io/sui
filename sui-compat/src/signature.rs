@@ -255,6 +255,13 @@ pub const SECRET_KEY_LEN: usize = 64;
 /// Length of a bare ed25519 seed, the legacy sui-only encoding.
 pub const SEED_LEN: usize = 32;
 
+#[must_use]
+pub fn generate_signing_key() -> ed25519_dalek::SigningKey {
+    let mut seed = [0u8; SEED_LEN];
+    rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut seed);
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+}
+
 /// A nix-compatible ed25519 secret key: `keyname:base64(seed || public)`.
 #[derive(Clone)]
 pub struct SecretKey {
@@ -279,7 +286,7 @@ impl SecretKey {
     pub fn generate(key_name: impl Into<String>) -> Self {
         Self {
             key_name: key_name.into(),
-            signing_key: ed25519_dalek::SigningKey::generate(&mut rand_core::OsRng),
+            signing_key: generate_signing_key(),
         }
     }
 
@@ -397,6 +404,35 @@ mod secret_key_tests {
         let rendered = k.to_secret_string();
         let (_, b64) = rendered.split_once(':').unwrap();
         assert_eq!(b64_decode(b64).unwrap().len(), SECRET_KEY_LEN);
+    }
+
+    #[test]
+    fn fixed_seed_key_and_signature_bytes_are_pinned() {
+        let k = SecretKey::from_signing_key("pin", ed25519_dalek::SigningKey::from_bytes(&[7u8; SEED_LEN]));
+        let fingerprint = compute_fingerprint(
+            "/nix/store/abc-hello-2.12.1",
+            "sha256:deadbeef",
+            226552,
+            &["glibc-2.37".to_string()],
+        );
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let public = k.to_public_string();
+        let (public_name, public_b64) = public.split_once(':').unwrap();
+        assert_eq!(public_name, "pin");
+        assert_eq!(
+            hex(&b64_decode(public_b64).unwrap()),
+            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+        );
+        let signed = k.sign_fingerprint(&fingerprint);
+        let (signed_name, signed_b64) = signed.split_once(':').unwrap();
+        assert_eq!(signed_name, "pin");
+        assert_eq!(
+            hex(&b64_decode(signed_b64).unwrap()),
+            concat!(
+                "6d392564be997baa08ae2c0bc9aeeb43787827e7fc5e52c3fc4e068c2ff49bfb",
+                "6cca102c7c506ff14a52f53d8902e1b85390aaed69b013a7282c9bb05323190d"
+            )
+        );
     }
 
     #[test]

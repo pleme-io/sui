@@ -31,11 +31,7 @@ impl CacheSigner {
     /// Generate a new random signing key pair.
     #[must_use]
     pub fn generate(key_name: String) -> Self {
-        let secret_key = SigningKey::generate(&mut rand_core::OsRng);
-        Self {
-            key_name,
-            secret_key,
-        }
+        Self::new(key_name, sui_compat::signature::generate_signing_key())
     }
 
     /// Return the key name.
