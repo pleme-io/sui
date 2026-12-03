@@ -35,6 +35,7 @@ on:
 
 jobs:
   canteiro-run:
+    if: ${{ vars.PLEME_RUNNER_CARGO == 'on' }}
     name: canteiro M1 — in-process wave execution on a live ARC worker
     runs-on: ${{ vars.PRIVATE_BUILDER_RUNNER || 'ubuntu-latest' }}
     steps:

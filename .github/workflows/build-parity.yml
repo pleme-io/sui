@@ -44,12 +44,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-
       # SINGLE-USER nix: the runner user owns /nix so sui's direct store writes
       # succeed (WritableStore::probe returns Some). This is the whole reason
       # build-parity works on CI where it can't on the operator's root-owned Mac
@@ -63,8 +57,10 @@ jobs:
       # (No separate writable-store check: `sui build-parity` opens the store
       # read-write and errors out typed if it isn't writable — the precondition
       # is enforced in the binary, not a bash `touch` probe.)
-      - name: Build sui
-        run: cargo build -p pleme-io-sui --bin sui
+      - name: nix build .#sui
+        run: |
+          . "$HOME/.nix-profile/etc/profile.d/nix.sh" 2>/dev/null || true
+          nix --extra-experimental-features 'nix-command flakes' build .#sui --out-link sui-out
 
       # The build-parity basket (grows over time). Each entry: build with sui AND
       # nix, byte-compare the output NAR. The starter row is a self-contained
@@ -80,4 +76,4 @@ jobs:
       - name: Run build-parity (typed sui subcommand)
         run: |
           . "$HOME/.nix-profile/etc/profile.d/nix.sh" 2>/dev/null || true
-          ./target/debug/sui build-parity | tee "$GITHUB_STEP_SUMMARY"
+          ./sui-out/bin/sui build-parity | tee "$GITHUB_STEP_SUMMARY"

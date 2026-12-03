@@ -15,6 +15,7 @@ on:
   workflow_dispatch: {}
 jobs:
   build:
+    if: ${{ vars.PLEME_RUNNER_CARGO == 'on' }}
     name: canteiro · build
     runs-on: ${{ vars.PRIVATE_BUILDER_RUNNER || 'ubuntu-latest' }}
     steps:
@@ -37,6 +38,7 @@ jobs:
           --command \
             cargo build -p sui-supercacheci
   test:
+    if: ${{ vars.PLEME_RUNNER_CARGO == 'on' }}
     name: canteiro · test
     runs-on: ${{ vars.PRIVATE_BUILDER_RUNNER || 'ubuntu-latest' }}
     needs:

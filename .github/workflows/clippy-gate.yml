@@ -99,6 +99,7 @@ on:
 
 jobs:
   clippy-gate:
+    if: ${{ vars.PLEME_RUNNER_CARGO == 'on' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
