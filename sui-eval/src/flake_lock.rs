@@ -363,7 +363,9 @@ fn resolve_latest(
     }
 }
 
-/// Resolve latest commit for a GitHub input via the GitHub API.
+/// Resolve the latest commit for a GitHub input. The default transport reads
+/// the rev with `git ls-remote` and `lastModified` from the fetched tarball's
+/// entry times, as cppnix does; `SUI_GITHUB_TRANSPORT=api` asks the REST API.
 pub(crate) fn resolve_github(
     original: &OriginalInput,
 ) -> Result<sui_compat::flake::LockedInput, FlakeLockUpdateError> {
@@ -375,6 +377,69 @@ pub(crate) fn resolve_github(
         .repo
         .as_deref()
         .ok_or(FlakeLockUpdateError::InvalidFormat)?;
+    if crate::fetcher::GithubTransport::current() == crate::fetcher::GithubTransport::Api {
+        return resolve_github_api(original, owner, repo);
+    }
+    let sha = match pinned_rev(original) {
+        Some(rev) => rev.to_string(),
+        None => {
+            let ref_name = original.git_ref.as_deref().unwrap_or("HEAD");
+            let token = crate::fetcher::github_token_for_url(&format!("https://github.com/{owner}/{repo}"))
+                .map_err(|e| FlakeLockUpdateError::FetchFailed(e.to_string()))?;
+            crate::git::github_ls_remote(owner, repo, ref_name, token.as_deref())
+                .map_err(|e| FlakeLockUpdateError::FetchFailed(format!("git ls-remote {owner}/{repo} {ref_name}: {e}")))?
+        }
+    };
+    let (nar_hash, tree) = github_tree(owner, repo, &sha)?;
+    let last_modified = tree_last_modified(&tree)
+        .ok_or_else(|| FlakeLockUpdateError::FetchFailed(format!("no entry time in {owner}/{repo}@{sha}")))?;
+    Ok(github_locked(original, owner, repo, &sha, nar_hash, last_modified))
+}
+
+fn github_tree(owner: &str, repo: &str, sha: &str) -> Result<(String, std::path::PathBuf), FlakeLockUpdateError> {
+    let fetch_key = sui_compat::flake::LockedInput {
+        source_type: "github".to_string(),
+        owner: Some(owner.to_string()),
+        repo: Some(repo.to_string()),
+        rev: Some(sha.to_string()),
+        ..sui_compat::flake::LockedInput::default()
+    };
+    let tree = crate::fetcher::InputFetcher::new()
+        .fetch(&fetch_key)
+        .map_err(|e| FlakeLockUpdateError::FetchFailed(format!("{owner}/{repo}@{sha}: {e}")))?;
+    let nar_hash = sui_compat::source::nar_hash_source_tree(&tree, "source")
+        .map_err(|e| FlakeLockUpdateError::FetchFailed(format!("narHash {owner}/{repo}@{sha}: {e}")))?
+        .nar_hash_sri;
+    Ok((nar_hash, tree))
+}
+
+/// A tarball's `lastModified` as cppnix reads it: the newest entry time. A
+/// GitHub archive stamps every entry with the commit time, which the
+/// extracted tree keeps on its files.
+pub(crate) fn tree_last_modified(root: &Path) -> Option<u64> {
+    fn walk(dir: &Path, newest: &mut Option<u64>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for entry in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
+            if meta.is_dir() {
+                walk(&entry.path(), newest);
+            } else if meta.is_file()
+                && let Some(t) = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            {
+                *newest = Some(newest.map_or(t.as_secs(), |n| n.max(t.as_secs())));
+            }
+        }
+    }
+    let mut newest = None;
+    walk(root, &mut newest);
+    newest
+}
+
+fn resolve_github_api(
+    original: &OriginalInput,
+    owner: &str,
+    repo: &str,
+) -> Result<sui_compat::flake::LockedInput, FlakeLockUpdateError> {
     let ref_name = pinned_rev(original).or(original.git_ref.as_deref()).unwrap_or("HEAD");
 
     let url = format!("https://api.github.com/repos/{owner}/{repo}/commits/{ref_name}");
@@ -419,19 +484,7 @@ pub(crate) fn resolve_github(
         .and_then(|d| d.as_str())
         .and_then(rfc3339_utc_seconds)
         .ok_or_else(|| FlakeLockUpdateError::FetchFailed(format!("no committer date for {owner}/{repo}@{sha}")))?;
-    let fetch_key = sui_compat::flake::LockedInput {
-        source_type: "github".to_string(),
-        owner: Some(owner.to_string()),
-        repo: Some(repo.to_string()),
-        rev: Some(sha.to_string()),
-        ..sui_compat::flake::LockedInput::default()
-    };
-    let tree = crate::fetcher::InputFetcher::new()
-        .fetch(&fetch_key)
-        .map_err(|e| FlakeLockUpdateError::FetchFailed(format!("{owner}/{repo}@{sha}: {e}")))?;
-    let nar_hash = sui_compat::source::nar_hash_source_tree(&tree, "source")
-        .map_err(|e| FlakeLockUpdateError::FetchFailed(format!("narHash {owner}/{repo}@{sha}: {e}")))?
-        .nar_hash_sri;
+    let (nar_hash, _) = github_tree(owner, repo, sha)?;
 
     Ok(github_locked(original, owner, repo, sha, nar_hash, last_modified))
 }
@@ -549,6 +602,23 @@ fn resolve_git(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_modified_is_the_newest_entry_time_of_the_unpacked_archive() {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, mtime) in [("r-abc/a.txt", 1_700_000_000_u64), ("r-abc/sub/b.txt", 1_796_312_434)] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_mtime(mtime);
+            header.set_cksum();
+            builder.append_data(&mut header, name, &b"x"[..]).unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        tar::Archive::new(&builder.into_inner().unwrap()[..]).unpack(dir.path()).unwrap();
+        assert_eq!(super::tree_last_modified(dir.path()), Some(1_796_312_434));
+        assert_eq!(super::tree_last_modified(tempfile::tempdir().unwrap().path()), None);
+    }
+
     fn stale_fixture(flake_nix: &str, lock: &serde_json::Value) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("flake.nix"), flake_nix).unwrap();

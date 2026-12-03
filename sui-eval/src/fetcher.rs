@@ -327,12 +327,35 @@ impl InputFetcher {
         format!("https://api.github.com/repos/{owner}/{repo}/tarball/{rev}")
     }
 
+    /// The tarball endpoint behind `github.com/<o>/<r>/archive`, the one that
+    /// honours a token for a private repository. It is not the REST API, so no
+    /// call is charged to the token's hourly quota.
+    #[must_use]
+    pub fn github_codeload_url(owner: &str, repo: &str, rev: &str) -> String {
+        format!("https://codeload.github.com/{owner}/{repo}/tar.gz/{rev}")
+    }
+
     pub fn github_download_url(owner: &str, repo: &str, rev: &str) -> Result<String, FetchError> {
+        Self::github_download_url_via(GithubTransport::current(), owner, repo, rev)
+    }
+
+    /// The download URL for a GitHub tarball under `transport`. Without a token
+    /// it is the public archive either way; with one, `Git` asks codeload and
+    /// `Api` asks the metered REST tarball endpoint. Both serve `git archive`
+    /// of the same tree, so the narHash is the same.
+    pub fn github_download_url_via(
+        transport: GithubTransport,
+        owner: &str,
+        repo: &str,
+        rev: &str,
+    ) -> Result<String, FetchError> {
         let archive = Self::github_archive_url(owner, repo, rev);
-        Ok(if github_token_for_url(&archive)?.is_some() {
-            Self::github_api_tarball_url(owner, repo, rev)
-        } else {
-            archive
+        if github_token_for_url(&archive)?.is_none() {
+            return Ok(archive);
+        }
+        Ok(match transport {
+            GithubTransport::Git => Self::github_codeload_url(owner, repo, rev),
+            GithubTransport::Api => Self::github_api_tarball_url(owner, repo, rev),
         })
     }
 
@@ -1000,6 +1023,7 @@ pub(crate) fn github_token_for_url(url: &str) -> Result<Option<String>, FetchErr
 fn github_repo_key(url: &str) -> Option<String> {
     let path = url
         .strip_prefix("https://api.github.com/repos/")
+        .or_else(|| url.strip_prefix("https://codeload.github.com/"))
         .or_else(|| url.strip_prefix("https://github.com/"))?;
     let mut parts = path.split('/');
     let owner = parts.next().filter(|s| !s.is_empty());
@@ -1130,6 +1154,12 @@ const TARBALL_TTL: std::time::Duration = std::time::Duration::from_secs(3600);
 /// `url`'s body, cached under `name` for cppnix's tarball TTL; a failed
 /// download falls back to a stale copy, as cppnix does.
 fn cached_download(name: &str, url: &str, accept: Option<&str>) -> Result<Vec<u8>, FetchError> {
+    cached_bytes(name, || download_with_accept(url, accept))
+}
+
+/// `fetch`'s bytes, cached under `name` for cppnix's tarball TTL; a failed
+/// fetch falls back to a stale copy.
+fn cached_bytes(name: &str, fetch: impl FnOnce() -> Result<Vec<u8>, FetchError>) -> Result<Vec<u8>, FetchError> {
     let path = sui_cache_dir("http").join(name);
     let fresh = std::fs::metadata(&path)
         .and_then(|m| m.modified())
@@ -1141,7 +1171,7 @@ fn cached_download(name: &str, url: &str, accept: Option<&str>) -> Result<Vec<u8
             return Ok(bytes);
         }
     }
-    match download_with_accept(url, accept) {
+    match fetch() {
         Ok(bytes) => {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -1186,15 +1216,54 @@ fn is_commit(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The commit a GitHub branch or tag names now, as cppnix asks the API for
-/// it (`Accept: application/vnd.github.sha`), cached for the tarball TTL.
-fn github_commit(owner: &str, repo: &str, reference: &str) -> Result<String, FetchError> {
+/// How sui asks GitHub for refs and private tarballs. `Git` (the default)
+/// uses `git ls-remote` and codeload, neither metered by the REST quota; `Api`
+/// is cppnix's REST path (`/commits/<ref>`, `/tarball/<rev>`), one quota call
+/// each, selected with `SUI_GITHUB_TRANSPORT=api`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GithubTransport {
+    #[default]
+    Git,
+    Api,
+}
+
+impl GithubTransport {
+    /// The transport a setting names; an unknown value warns and keeps the default.
+    #[must_use]
+    pub fn from_setting(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("" | "git") => Self::Git,
+            Some("api") => Self::Api,
+            Some(other) => {
+                tracing::warn!(value = other, "SUI_GITHUB_TRANSPORT is neither `git` nor `api`; using `git`");
+                Self::Git
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn current() -> Self {
+        Self::from_setting(std::env::var("SUI_GITHUB_TRANSPORT").ok().as_deref())
+    }
+}
+
+/// The commit a GitHub branch or tag names now, cached for the tarball TTL.
+/// Read with `git ls-remote` unless the transport is `Api`.
+pub(crate) fn github_commit(owner: &str, repo: &str, reference: &str) -> Result<String, FetchError> {
     if is_commit(reference) {
         return Ok(reference.to_string());
     }
     let url = format!("https://api.github.com/repos/{owner}/{repo}/commits/{reference}");
     let name = format!("github-ref-{owner}-{repo}-{}", url_to_safe_name(reference));
-    let body = cached_download(&name, &url, Some("application/vnd.github.sha"))?;
+    let body = match GithubTransport::current() {
+        GithubTransport::Api => cached_download(&name, &url, Some("application/vnd.github.sha"))?,
+        GithubTransport::Git => cached_bytes(&name, || {
+            let token = github_token_for_url(&InputFetcher::github_archive_url(owner, repo, reference))?;
+            crate::git::github_ls_remote(owner, repo, reference, token.as_deref())
+                .map(String::into_bytes)
+                .map_err(|e| FetchError::Download(format!("git ls-remote github.com/{owner}/{repo} {reference}: {e}")))
+        })?,
+    };
     let sha = String::from_utf8_lossy(&body).trim().to_string();
     if is_commit(&sha) {
         Ok(sha)
@@ -1566,11 +1635,38 @@ mod tests {
     }
 
     #[test]
-    fn a_private_input_is_fetched_where_github_honours_the_token() {
+    fn a_private_input_is_fetched_from_codeload_which_no_rest_quota_meters() {
+        let url = with_nix_conf(Some("access-tokens = github.com/pleme-io=fixture-token\n"), || {
+            InputFetcher::github_download_url_via(GithubTransport::Git, "pleme-io", "nix", "deadbeef").unwrap()
+        });
+        assert_eq!(url, "https://codeload.github.com/pleme-io/nix/tar.gz/deadbeef");
+    }
+
+    #[test]
+    fn the_default_transport_fetches_a_private_input_from_codeload() {
+        assert_eq!(GithubTransport::from_setting(None), GithubTransport::Git);
         let url = with_nix_conf(Some("access-tokens = github.com/pleme-io=fixture-token\n"), || {
             InputFetcher::github_download_url("pleme-io", "nix", "deadbeef").unwrap()
         });
+        assert_eq!(url, "https://codeload.github.com/pleme-io/nix/tar.gz/deadbeef");
+    }
+
+    #[test]
+    fn the_api_transport_keeps_the_rest_tarball_endpoint() {
+        assert_eq!(GithubTransport::from_setting(Some("api")), GithubTransport::Api);
+        assert_eq!(GithubTransport::from_setting(Some("bogus")), GithubTransport::Git);
+        let url = with_nix_conf(Some("access-tokens = github.com/pleme-io=fixture-token\n"), || {
+            InputFetcher::github_download_url_via(GithubTransport::Api, "pleme-io", "nix", "deadbeef").unwrap()
+        });
         assert_eq!(url, "https://api.github.com/repos/pleme-io/nix/tarball/deadbeef");
+    }
+
+    #[test]
+    fn a_codeload_url_carries_the_repos_token() {
+        let token = with_nix_conf(Some("access-tokens = github.com/pleme-io=fixture-token\n"), || {
+            github_token_for_url("https://codeload.github.com/pleme-io/nix/tar.gz/deadbeef").unwrap()
+        });
+        assert_eq!(token.as_deref(), Some("fixture-token"));
     }
 
     #[test]

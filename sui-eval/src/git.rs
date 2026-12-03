@@ -38,30 +38,154 @@ pub(crate) fn http_auth(url: &str, tokens: &AccessTokens) -> Option<HttpAuth> {
     }
     let path = path.split(['?', '#']).next().unwrap_or("");
     let token = tokens.for_url(authority, &format!("{authority}/{path}"))?;
+    Some(HttpAuth {
+        config_key: format!("http.{scheme}://{authority}/.extraHeader"),
+        header: basic_auth_header(token),
+    })
+}
+
+/// The `Authorization: Basic` header git sends for an access token, in the
+/// user:password form each forge accepts for it.
+pub(crate) fn basic_auth_header(token: &str) -> String {
     let user_pass = match token.split_once(':') {
         Some(("PAT" | "OAuth2", value)) => format!("oauth2:{value}"),
         _ => format!("x-access-token:{token}"),
     };
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(user_pass);
-    Some(HttpAuth {
-        config_key: format!("http.{scheme}://{authority}/.extraHeader"),
-        header: format!("Authorization: Basic {encoded}"),
-    })
+    format!("Authorization: Basic {encoded}")
+}
+
+fn add_config_env(cmd: &mut Command, key: &str, value: &str) {
+    let base = std::env::var("GIT_CONFIG_COUNT")
+        .ok()
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    cmd.env(format!("GIT_CONFIG_KEY_{base}"), key)
+        .env(format!("GIT_CONFIG_VALUE_{base}"), value)
+        .env("GIT_CONFIG_COUNT", (base + 1).to_string());
 }
 
 pub(crate) fn remote_git(url: &str, tokens: &AccessTokens) -> Command {
     let mut cmd = Command::new("git");
     if let Some(auth) = http_auth(url, tokens) {
-        let base = std::env::var("GIT_CONFIG_COUNT")
-            .ok()
-            .and_then(|n| n.parse::<usize>().ok())
-            .unwrap_or(0);
-        cmd.env(format!("GIT_CONFIG_KEY_{base}"), auth.config_key)
-            .env(format!("GIT_CONFIG_VALUE_{base}"), auth.header)
-            .env("GIT_CONFIG_COUNT", (base + 1).to_string());
+        add_config_env(&mut cmd, &auth.config_key, &auth.header);
     }
     cmd
+}
+
+/// One way of asking GitHub for its refs over the git protocol, which no
+/// REST quota meters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LsRemoteAttempt {
+    pub url: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub extra_header: Option<(String, String)>,
+}
+
+/// The ref patterns `git ls-remote` is asked for, so the server sends only the
+/// refs `ref_name` can resolve to. A tag's peeled line is named explicitly:
+/// a pattern matches whole names, and `refs/tags/v1^{}` is not `refs/tags/v1`.
+#[must_use]
+pub(crate) fn ls_remote_patterns(ref_name: &str) -> Vec<String> {
+    if ref_name == "HEAD" {
+        return vec!["HEAD".to_string()];
+    }
+    if ref_name.starts_with("refs/") {
+        return vec![ref_name.to_string(), format!("{ref_name}^{{}}")];
+    }
+    vec![
+        format!("refs/heads/{ref_name}"),
+        format!("refs/tags/{ref_name}"),
+        format!("refs/tags/{ref_name}^{{}}"),
+    ]
+}
+
+/// The attempts, in order: HTTPS with the token as an extra header (or
+/// anonymous), then SSH in batch mode for a host whose credential is a key.
+/// Neither may prompt: a fetcher that waits on a terminal hangs a build.
+#[must_use]
+pub(crate) fn github_ls_remote_attempts(
+    owner: &str,
+    repo: &str,
+    ref_name: &str,
+    token: Option<&str>,
+) -> Vec<LsRemoteAttempt> {
+    let patterns = ls_remote_patterns(ref_name);
+    let no_prompt = ("GIT_TERMINAL_PROMPT".to_string(), "0".to_string());
+    let https = format!("https://github.com/{owner}/{repo}.git");
+    let mut https_args = vec!["-c".to_string(), "credential.helper=".to_string(), "ls-remote".to_string(), https.clone()];
+    https_args.extend(patterns.iter().cloned());
+    let ssh = format!("git@github.com:{owner}/{repo}.git");
+    let mut ssh_args = vec!["ls-remote".to_string(), ssh.clone()];
+    ssh_args.extend(patterns);
+    let mut ssh_env = vec![no_prompt.clone()];
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        ssh_env.push(("GIT_SSH_COMMAND".to_string(), "ssh -o BatchMode=yes".to_string()));
+    }
+    vec![
+        LsRemoteAttempt {
+            url: https,
+            args: https_args,
+            env: vec![no_prompt],
+            extra_header: token.map(|t| ("http.https://github.com/.extraHeader".to_string(), basic_auth_header(t))),
+        },
+        LsRemoteAttempt { url: ssh, args: ssh_args, env: ssh_env, extra_header: None },
+    ]
+}
+
+/// The commit `ref_name` names on GitHub now, read with `git ls-remote`.
+///
+/// # Errors
+/// Every attempt failed or no attempt listed the ref; each reason is kept.
+pub(crate) fn github_ls_remote(owner: &str, repo: &str, ref_name: &str, token: Option<&str>) -> Result<String, String> {
+    let mut failures = Vec::new();
+    for attempt in github_ls_remote_attempts(owner, repo, ref_name, token) {
+        let mut cmd = Command::new("git");
+        if let Some((key, value)) = &attempt.extra_header {
+            add_config_env(&mut cmd, key, value);
+        }
+        let output = cmd
+            .args(&attempt.args)
+            .envs(attempt.env.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .output();
+        match output {
+            Ok(o) if o.status.success() => {
+                let listing = String::from_utf8_lossy(&o.stdout);
+                match ls_remote_commit(&listing, ref_name) {
+                    Some(sha) => return Ok(sha),
+                    None => failures.push(format!("{}: ref {ref_name} not listed", attempt.url)),
+                }
+            }
+            Ok(o) => failures.push(format!("{}: {}", attempt.url, String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => failures.push(format!("{}: git: {e}", attempt.url)),
+        }
+    }
+    Err(failures.join("; "))
+}
+
+/// The commit `ref_name` names in `git ls-remote` output (`<sha>\t<ref>`
+/// lines): `HEAD`, a full `refs/...` name, else a branch before a tag before
+/// an exact name. An annotated tag answers its peeled `^{}` commit, never the
+/// tag object.
+#[must_use]
+pub fn ls_remote_commit(listing: &str, ref_name: &str) -> Option<String> {
+    let rows: Vec<(&str, &str)> = listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .map(|(sha, name)| (sha.trim(), name.trim()))
+        .collect();
+    let candidates = if ref_name == "HEAD" || ref_name.starts_with("refs/") {
+        vec![ref_name.to_string()]
+    } else {
+        vec![format!("refs/heads/{ref_name}"), format!("refs/tags/{ref_name}"), ref_name.to_string()]
+    };
+    let lookup = |name: &str| rows.iter().find(|(_, n)| *n == name).map(|(sha, _)| (*sha).to_string());
+    candidates
+        .iter()
+        .find_map(|c| lookup(&format!("{c}^{{}}")).or_else(|| lookup(c)))
 }
 
 fn load_tokens() -> Result<AccessTokens, String> {
@@ -438,27 +562,8 @@ pub fn ls_remote(url: &str, ref_name: &str) -> Result<String, String> {
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    // Parse git ls-remote output: "<sha>\t<refname>\n"
-    let candidates = [
-        format!("refs/heads/{ref_name}"),
-        format!("refs/tags/{ref_name}"),
-        ref_name.to_string(),
-    ];
-
-    for line in stdout.lines() {
-        let mut parts = line.split('\t');
-        let Some(sha) = parts.next() else { continue };
-        let Some(name) = parts.next() else { continue };
-        for candidate in &candidates {
-            if name == candidate {
-                return Ok(sha.to_string());
-            }
-        }
-    }
-
-    Err(format!("ref {ref_name} not found in remote {url}"))
+    ls_remote_commit(&String::from_utf8_lossy(&output.stdout), ref_name)
+        .ok_or_else(|| format!("ref {ref_name} not found in remote {url}"))
 }
 
 /// Extract name and oid from a handshake Ref.
@@ -1004,6 +1109,61 @@ mod tests {
         assert_eq!(rev_count(&dir).unwrap(), 3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    const LISTING: &str = "24e2b64fe683b5e8fb71b67b8271273a1bb6f36f\tHEAD\n\
+1111111111111111111111111111111111111111\trefs/heads/main\n\
+872367b841c9790fdf8726ae8fccde32fc161592\trefs/tags/2.18.0\n\
+44fb1192185cdd03343da7faa08a1c605f773419\trefs/tags/2.18.0^{}\n\
+3333333333333333333333333333333333333333\trefs/tags/light\n\
+4444444444444444444444444444444444444444\trefs/heads/both\n\
+5555555555555555555555555555555555555555\trefs/tags/both\n";
+
+    #[test]
+    fn ls_remote_reads_head_and_a_branch() {
+        assert_eq!(ls_remote_commit(LISTING, "HEAD").as_deref(), Some("24e2b64fe683b5e8fb71b67b8271273a1bb6f36f"));
+        assert_eq!(ls_remote_commit(LISTING, "main").as_deref(), Some("1111111111111111111111111111111111111111"));
+        assert_eq!(ls_remote_commit(LISTING, "refs/heads/main").as_deref(), Some("1111111111111111111111111111111111111111"));
+    }
+
+    #[test]
+    fn an_annotated_tag_resolves_to_its_peeled_commit_not_the_tag_object() {
+        assert_eq!(ls_remote_commit(LISTING, "2.18.0").as_deref(), Some("44fb1192185cdd03343da7faa08a1c605f773419"));
+        assert_eq!(ls_remote_commit(LISTING, "refs/tags/2.18.0").as_deref(), Some("44fb1192185cdd03343da7faa08a1c605f773419"));
+        assert_eq!(ls_remote_commit(LISTING, "light").as_deref(), Some("3333333333333333333333333333333333333333"));
+    }
+
+    #[test]
+    fn a_branch_wins_over_a_tag_of_the_same_name_and_an_absent_ref_is_none() {
+        assert_eq!(ls_remote_commit(LISTING, "both").as_deref(), Some("4444444444444444444444444444444444444444"));
+        assert_eq!(ls_remote_commit(LISTING, "absent"), None);
+        assert_eq!(ls_remote_commit("", "HEAD"), None);
+    }
+
+    #[test]
+    fn the_patterns_name_a_tags_peeled_line() {
+        assert_eq!(ls_remote_patterns("HEAD"), vec!["HEAD"]);
+        assert_eq!(ls_remote_patterns("v1"), vec!["refs/heads/v1", "refs/tags/v1", "refs/tags/v1^{}"]);
+        assert_eq!(ls_remote_patterns("refs/tags/v1"), vec!["refs/tags/v1", "refs/tags/v1^{}"]);
+    }
+
+    #[test]
+    fn github_ls_remote_never_prompts_and_carries_the_token_out_of_argv() {
+        let attempts = github_ls_remote_attempts("pleme-io", "nix", "main", Some("fixture-token"));
+        assert_eq!(attempts.len(), 2);
+        let https = &attempts[0];
+        assert_eq!(https.url, "https://github.com/pleme-io/nix.git");
+        assert_eq!(&https.args[..4], ["-c", "credential.helper=", "ls-remote", "https://github.com/pleme-io/nix.git"]);
+        assert!(https.env.contains(&("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())));
+        assert!(!https.args.iter().any(|a| a.contains("fixture-token") || a.contains("Authorization")));
+        let (key, header) = https.extra_header.clone().unwrap();
+        assert_eq!(key, "http.https://github.com/.extraHeader");
+        assert_eq!(header, basic_auth_header("fixture-token"));
+        let ssh = &attempts[1];
+        assert_eq!(ssh.url, "git@github.com:pleme-io/nix.git");
+        assert!(ssh.env.contains(&("GIT_TERMINAL_PROMPT".to_string(), "0".to_string())));
+        assert_eq!(ssh.extra_header, None);
+        assert_eq!(github_ls_remote_attempts("o", "r", "HEAD", None)[0].extra_header, None);
     }
 
     #[test]

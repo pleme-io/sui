@@ -107,6 +107,18 @@
           { flake = portoServer; attr = "porto"; }
         ];
 
+      githubTransportTests = sys: (substrate.rust.workspace {
+        src = ./.;
+        member = "pleme-io-sui";
+        tests.cargo.runs = [{
+          args = [ "-p" "sui-eval" "--lib" ];
+          harnessArgs = [
+            "ls_remote" "annotated_tag" "a_branch_wins" "the_patterns" "codeload"
+            "transport" "last_modified_is" "a_public_input" "a_token_for_another" "a_token_included"
+          ];
+        }];
+      }).checks.${sys}.tests;
+
       asNixNames = [
         "nix"
         "nix-build"
@@ -146,6 +158,12 @@
       checks = builtins.foldl'
         (acc: sys: acc // {
           ${sys} = (acc.${sys} or { }) // {
+            github-transport = githubTransportTests sys;
+          };
+        })
+        (builtins.foldl'
+        (acc: sys: acc // {
+          ${sys} = (acc.${sys} or { }) // {
             nixos-switch = import ./nix/tests/nixos-switch.nix {
               pkgs = substrate.inputs.nixpkgs.legacyPackages.${sys};
               sui = allPackages.${sys}.sui;
@@ -153,7 +171,8 @@
           };
         })
         (base.checks or { })
-        [ "x86_64-linux" "aarch64-linux" ];
+        [ "x86_64-linux" "aarch64-linux" ])
+        (builtins.attrNames (base.checks or { }));
 
       # Re-attached after the bare substrate.rust.workspace migration (b1b9e09)
       # dropped the module trio. `overlays.default` + `packages` are still auto-emitted

@@ -6687,7 +6687,7 @@ fn flake_prefetch(flake_ref: &str, json: bool) -> Result<(), CliError> {
         let owner = parts.next().ok_or_else(|| CliError::NotImplemented("flake prefetch: bad github ref".into()))?;
         let repo = parts.next().ok_or_else(|| CliError::NotImplemented("flake prefetch: bad github ref".into()))?;
         let r#ref = parts.next().unwrap_or("HEAD");
-        let url = format!("https://api.github.com/repos/{owner}/{repo}/tarball/{}", r#ref);
+        let url = sui_eval::fetcher::InputFetcher::github_archive_url(owner, repo, r#ref);
         (http_get(&url)?, url)
     } else if flake_ref.starts_with("http://") || flake_ref.starts_with("https://") {
         (http_get(flake_ref)?, flake_ref.to_string())
