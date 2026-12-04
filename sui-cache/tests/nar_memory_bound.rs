@@ -42,9 +42,9 @@
 //! and a single test in it means nothing else is allocating on another thread
 //! while the meter is running.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+mod meter;
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -54,71 +54,7 @@ use sui_cache::config::{BackendConfig, CacheConfig};
 use sui_cache::{AppState, LocalStorage, StorageBackend, TieredBackend, build_router};
 use tower::ServiceExt;
 
-// ───────────────────────────────────────────────────────────────────────────
-// The meter
-// ───────────────────────────────────────────────────────────────────────────
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-struct CountingAlloc;
-
-// SAFETY: every method forwards to `System`, unchanged, and only adds relaxed
-// atomic bookkeeping around it. No pointer is created, altered or consumed by
-// this wrapper, so the `GlobalAlloc` contract is exactly `System`'s.
-unsafe impl GlobalAlloc for CountingAlloc {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            note_alloc(layout.size());
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-        unsafe { System.dealloc(ptr, layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let p = unsafe { System.realloc(ptr, layout, new_size) };
-        if !p.is_null() {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            note_alloc(new_size);
-        }
-        p
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if !p.is_null() {
-            note_alloc(layout.size());
-        }
-        p
-    }
-}
-
-fn note_alloc(size: usize) {
-    let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
-    PEAK.fetch_max(live, Ordering::Relaxed);
-}
-
-#[global_allocator]
-static ALLOC: CountingAlloc = CountingAlloc;
-
-/// Run `f` and return the high-water heap growth **above the level live when it
-/// started**, in bytes.
-async fn peak_growth<F, Fut, T>(f: F) -> (usize, T)
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let base = LIVE.load(Ordering::Relaxed);
-    PEAK.store(base, Ordering::Relaxed);
-    let out = f().await;
-    let peak = PEAK.load(Ordering::Relaxed);
-    (peak.saturating_sub(base), out)
-}
+use meter::peak_growth;
 
 // ───────────────────────────────────────────────────────────────────────────
 // Fixtures

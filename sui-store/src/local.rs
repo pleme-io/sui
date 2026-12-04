@@ -166,6 +166,104 @@ impl LocalStore {
             .collect())
     }
 
+    pub async fn max_path_id(&self) -> StoreResult<i64> {
+        use sea_orm::QuerySelect;
+        let max: Option<Option<i64>> = valid_path::Entity::find()
+            .select_only()
+            .column_as(valid_path::Column::Id.max(), "max_id")
+            .into_tuple()
+            .one(&self.db)
+            .await
+            .map_err(db_err)?;
+        Ok(max.flatten().unwrap_or(0))
+    }
+    pub async fn paths_after(&self, after: i64, limit: u64) -> StoreResult<Vec<(i64, String)>> {
+        use sea_orm::QuerySelect;
+        valid_path::Entity::find()
+            .select_only()
+            .column(valid_path::Column::Id)
+            .column(valid_path::Column::Path)
+            .filter(valid_path::Column::Id.gt(after))
+            .order_by_asc(valid_path::Column::Id)
+            .limit(limit)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(db_err)
+    }
+    pub async fn path_of_hash(&self, hash: &str) -> StoreResult<Option<String>> {
+        use sea_orm::QuerySelect;
+        let (lo, hi) = self.hash_range(hash);
+        valid_path::Entity::find()
+            .select_only()
+            .column(valid_path::Column::Path)
+            .filter(valid_path::Column::Path.gte(lo))
+            .filter(valid_path::Column::Path.lt(hi))
+            .into_tuple()
+            .one(&self.db)
+            .await
+            .map_err(db_err)
+    }
+    pub async fn path_digests_of(&self, hashes: &[String]) -> StoreResult<Vec<(String, String, Vec<String>)>> {
+        use sea_orm::{Condition, QuerySelect};
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut wanted = Condition::any();
+        for h in hashes {
+            let (lo, hi) = self.hash_range(h);
+            wanted = wanted.add(
+                Condition::all()
+                    .add(valid_path::Column::Path.gte(lo))
+                    .add(valid_path::Column::Path.lt(hi)),
+            );
+        }
+        let rows: Vec<(i64, String, String)> = valid_path::Entity::find()
+            .select_only()
+            .column(valid_path::Column::Id)
+            .column(valid_path::Column::Path)
+            .column(valid_path::Column::Hash)
+            .filter(wanted)
+            .into_tuple()
+            .all(&self.db)
+            .await
+            .map_err(db_err)?;
+        let ids: Vec<i64> = rows.iter().map(|(id, _, _)| *id).collect();
+        let edges = reference::Entity::find()
+            .filter(reference::Column::Referrer.is_in(ids))
+            .all(&self.db)
+            .await
+            .map_err(db_err)?;
+        let targets: Vec<i64> = edges.iter().map(|e| e.reference).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let mut names: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+        for chunk in targets.chunks(500) {
+            let page: Vec<(i64, String)> = valid_path::Entity::find()
+                .select_only()
+                .column(valid_path::Column::Id)
+                .column(valid_path::Column::Path)
+                .filter(valid_path::Column::Id.is_in(chunk.iter().copied()))
+                .into_tuple()
+                .all(&self.db)
+                .await
+                .map_err(db_err)?;
+            names.extend(page);
+        }
+        let mut refs: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+        for e in &edges {
+            if let Some(target) = names.get(&e.reference) {
+                refs.entry(e.referrer).or_default().push(target.clone());
+            }
+        }
+        Ok(rows
+            .into_iter()
+            .map(|(id, path, hash)| (path, hash, refs.remove(&id).unwrap_or_default()))
+            .collect())
+    }
+
+    fn hash_range(&self, hash: &str) -> (String, String) {
+        (format!("{}/{hash}-", self.store_dir), format!("{}/{hash}.", self.store_dir))
+    }
+
     /// Valid signed (substituted) paths registered at or after `since` (unix seconds), with their recorded references.
     ///
     /// # Errors
@@ -2239,6 +2337,48 @@ mod tests {
             let q = store.query_path_info(&StorePath::from_absolute_path(&path).unwrap()).await.unwrap().unwrap();
             assert_eq!((q.nar_hash, q.references), (hash, refs));
         }
+    }
+
+    #[tokio::test]
+    async fn the_bounded_reads_agree_with_the_bulk_read() {
+        let store = LocalStore::open_in_memory().await.unwrap();
+        assert_eq!(store.max_path_id().await.unwrap(), 0);
+        let info = |path: &str, refs: Vec<String>| PathInfo {
+            path: path.to_string(),
+            nar_hash: nar_hash("aaa"),
+            nar_size: 1,
+            references: refs,
+            deriver: None,
+            signatures: vec![],
+            registration_time: 1,
+            content_address: None,
+        };
+        let dep = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-rust-std";
+        let near = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbc-other";
+        let tool = "/nix/store/dddddddddddddddddddddddddddddddd-rust-stable";
+        store.register_path(&info(dep, vec![])).await.unwrap();
+        store.register_path(&info(near, vec![])).await.unwrap();
+        store.register_path(&info(tool, vec![dep.to_string()])).await.unwrap();
+
+        let all = store.paths_after(0, 10).await.unwrap();
+        assert_eq!(all.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>(), [dep, near, tool]);
+        assert_eq!(store.max_path_id().await.unwrap(), all[2].0);
+        assert_eq!(store.paths_after(all[0].0, 1).await.unwrap(), vec![all[1].clone()]);
+        assert!(store.paths_after(all[2].0, 10).await.unwrap().is_empty());
+
+        assert_eq!(store.path_of_hash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await.unwrap().as_deref(), Some(dep));
+        assert_eq!(store.path_of_hash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbd").await.unwrap(), None);
+
+        let bulk = store.path_digests().await.unwrap();
+        let mut some = store
+            .path_digests_of(&["dddddddddddddddddddddddddddddddd".into(), "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(), "zzzz".into()])
+            .await
+            .unwrap();
+        some.sort();
+        let mut want: Vec<_> = bulk.into_iter().filter(|(p, _, _)| p != near).collect();
+        want.sort();
+        assert_eq!(some, want);
+        assert!(store.path_digests_of(&[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -30,7 +30,9 @@
 //! operators who do want the backfill, and `max_per_pass` bounds either mode
 //! so a large build cannot turn one tick into an unbounded upload.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use sha2::{Digest as _, Sha256};
 
 use sui_compat::hash::{HashAlgorithm, NixHash};
 use sui_compat::store_path_scan::hash_part;
@@ -39,21 +41,29 @@ use sui_compat::store_path_scan::hash_part;
 /// references, normalized so a local-store record and a published narinfo
 /// compare equal exactly when they agree (hex vs nix32, absolute paths vs
 /// basenames do not matter).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PathDigest {
-    nar_sha256: Option<Vec<u8>>,
-    references: BTreeSet<String>,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PathDigest([u8; 32]);
 
 impl PathDigest {
     /// A digest from a NAR hash (`sha256:<hex|nix32>` or SRI) and references
     /// (absolute paths or basenames).
     #[must_use]
     pub fn new<'a>(nar_hash: &str, references: impl IntoIterator<Item = &'a str>) -> Self {
-        Self {
-            nar_sha256: NixHash::parse_any(HashAlgorithm::Sha256, nar_hash).ok().map(|h| h.digest),
-            references: references.into_iter().filter_map(hash_part).map(str::to_string).collect(),
+        let nar = NixHash::parse_any(HashAlgorithm::Sha256, nar_hash).ok().map(|h| h.digest);
+        let references: BTreeSet<&str> = references.into_iter().filter_map(hash_part).collect();
+        let mut h = Sha256::new();
+        match nar {
+            Some(d) => {
+                h.update([1]);
+                h.update(&d);
+            }
+            None => h.update([0]),
         }
+        for r in references {
+            h.update(r.as_bytes());
+            h.update([0]);
+        }
+        Self(h.finalize().into())
     }
 
     /// The digest a published narinfo records; `None` when it does not parse.
@@ -102,21 +112,63 @@ impl Published {
 }
 
 /// Paths admission refused, each with the local record it refused.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Refused {
     held: HashMap<String, PathDigest>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl Default for Refused {
+    fn default() -> Self {
+        Self::with_cap(crate::config::WatchConfig::default().max_held)
+    }
 }
 
 impl Refused {
-    /// Record that `hash`, with this local record, was refused.
-    pub fn record(&mut self, hash: &str, digest: PathDigest) {
-        self.held.insert(hash.to_string(), digest);
+    #[must_use]
+    pub fn with_cap(cap: usize) -> Self {
+        Self { held: HashMap::new(), order: VecDeque::new(), cap }
     }
 
-    /// The hashes to skip this pass; a refusal whose record changed is forgotten.
-    pub fn current(&mut self, local: &HashMap<String, PathDigest>) -> HashSet<String> {
-        self.held.retain(|h, d| local.get(h).is_none_or(|l| l == d));
-        self.held.keys().cloned().collect()
+    /// Record that `hash`, with this local record, was refused.
+    pub fn record(&mut self, hash: &str, digest: PathDigest) {
+        if self.held.insert(hash.to_string(), digest).is_none() {
+            self.order.push_back(hash.to_string());
+        }
+        while self.held.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else { break };
+            self.held.remove(&oldest);
+        }
+    }
+
+    pub fn settle(&mut self, hash: &str, local: Option<PathDigest>) {
+        if self.held.get(hash).is_some_and(|d| Some(*d) != local) {
+            self.held.remove(hash);
+            if self.order.len() > self.cap.saturating_mul(2).max(16) {
+                let held = &self.held;
+                self.order.retain(|h| held.contains_key(h));
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn contains(&self, hash: &str) -> bool {
+        self.held.contains_key(hash)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.held.keys()
     }
 }
 
@@ -175,20 +227,47 @@ pub fn plan_capture(
     held: &HashSet<String>,
     max_per_pass: usize,
 ) -> CapturePlan {
-    let mut candidates: Vec<String> = valid
-        .iter()
-        .filter(|h| !held.contains(*h))
-        .filter(|h| stale.contains(*h) || (!cached.contains(*h) && !baseline.contains(*h)))
-        .cloned()
-        .collect();
-    candidates.sort_unstable();
-    candidates.dedup();
-
-    let deferred = candidates.len().saturating_sub(max_per_pass);
-    candidates.truncate(max_per_pass);
+    let mut pick = Selection::new(max_per_pass);
+    for h in valid {
+        if !held.contains(h) && (stale.contains(h) || (!cached.contains(h) && !baseline.contains(h))) {
+            pick.offer(h.clone(), h.clone());
+        }
+    }
+    let (chosen, deferred) = pick.finish();
     CapturePlan {
-        to_capture: candidates,
+        to_capture: chosen.into_iter().map(|(h, _)| h).collect(),
         deferred,
+    }
+}
+
+#[derive(Debug)]
+pub struct Selection {
+    cap: usize,
+    chosen: BTreeMap<String, String>,
+    offered: usize,
+}
+
+impl Selection {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self { cap, chosen: BTreeMap::new(), offered: 0 }
+    }
+
+    pub fn offer(&mut self, hash: String, path: String) {
+        if self.chosen.contains_key(&hash) {
+            return;
+        }
+        self.offered += 1;
+        self.chosen.insert(hash, path);
+        if self.chosen.len() > self.cap {
+            self.chosen.pop_last();
+        }
+    }
+
+    #[must_use]
+    pub fn finish(self) -> (Vec<(String, String)>, usize) {
+        let deferred = self.offered - self.chosen.len();
+        (self.chosen.into_iter().collect(), deferred)
     }
 }
 
@@ -200,6 +279,189 @@ pub async fn enforce_bound(
     let result = crate::gc::evict_to_size(storage, max_bytes).await?;
     baseline.extend(result.evicted.iter().cloned());
     Ok(result)
+}
+
+#[async_trait::async_trait]
+pub trait LocalPaths: Send + Sync {
+    async fn high_water(&self) -> Result<i64, crate::CacheError>;
+    async fn page_after(&self, after: i64, limit: u64) -> Result<Vec<(i64, String)>, crate::CacheError>;
+    async fn digests_of(&self, hashes: &[String]) -> Result<Vec<(String, String, Vec<String>)>, crate::CacheError>;
+    async fn contains(&self, hash: &str) -> Result<bool, crate::CacheError>;
+}
+
+pub struct LocalUniverse<'a>(pub &'a dyn LocalPaths);
+
+#[async_trait::async_trait]
+impl sui_castore::RefUniverse for LocalUniverse<'_> {
+    async fn is_real(&self, hash: &str) -> Result<bool, crate::CacheError> {
+        self.0.contains(hash).await
+    }
+}
+
+pub const PAGE_ROWS: u64 = 4096;
+pub const RECORD_CHUNK: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PassPlan {
+    pub to_capture: Vec<(String, String)>,
+    pub stale: HashSet<String>,
+    pub scanned: usize,
+    pub held: usize,
+    pub deferred: usize,
+    pub unread: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retained {
+    pub published: usize,
+    pub held: usize,
+    pub evicted: usize,
+}
+
+#[derive(Debug)]
+pub struct Watcher {
+    since: i64,
+    max_per_pass: usize,
+    capture_derivations: bool,
+    published: Published,
+    refused: Refused,
+    evicted: HashSet<String>,
+}
+
+impl Watcher {
+    pub async fn start(
+        local: &dyn LocalPaths,
+        initial_reconcile: bool,
+        max_per_pass: usize,
+        config: &crate::config::WatchConfig,
+    ) -> Result<Self, crate::CacheError> {
+        let since = if initial_reconcile { 0 } else { local.high_water().await? };
+        Ok(Self {
+            since,
+            max_per_pass,
+            capture_derivations: config.capture_derivations,
+            published: Published::default(),
+            refused: Refused::with_cap(config.max_held),
+            evicted: HashSet::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn since(&self) -> i64 {
+        self.since
+    }
+
+    #[must_use]
+    pub fn retained(&self) -> Retained {
+        Retained { published: self.published.digests.len(), held: self.refused.len(), evicted: self.evicted.len() }
+    }
+
+    fn admits(&self, path: &str) -> bool {
+        self.capture_derivations || !path.ends_with(".drv")
+    }
+
+    pub async fn plan(
+        &mut self,
+        local: &dyn LocalPaths,
+        storage: &dyn crate::StorageBackend,
+    ) -> Result<PassPlan, crate::CacheError> {
+        let cached: HashSet<String> = storage.list_narinfos().await.unwrap_or_default().into_iter().collect();
+        self.published.refresh(storage, &cached).await;
+
+        let keys: Vec<String> = self
+            .published
+            .digests
+            .keys()
+            .chain(self.refused.keys())
+            .chain(self.evicted.iter())
+            .cloned()
+            .collect::<BTreeSet<String>>()
+            .into_iter()
+            .collect();
+        let mut stale: BTreeMap<String, String> = BTreeMap::new();
+        let mut unread = 0;
+        for chunk in keys.chunks(RECORD_CHUNK) {
+            let rows = match local.digests_of(chunk).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!(target: "sui::cache_watch", error = %e, "local records unread; stale and held entries kept this pass");
+                    unread += chunk.len();
+                    continue;
+                }
+            };
+            let found: HashMap<String, (String, PathDigest)> = rows
+                .into_iter()
+                .filter_map(|(path, nar, refs)| {
+                    let hash = hash_part(&path)?.to_string();
+                    let digest = PathDigest::new(&nar, refs.iter().map(String::as_str));
+                    Some((hash, (path, digest)))
+                })
+                .collect();
+            for h in chunk {
+                let here = found.get(h);
+                if let (Some((path, d)), Some(p)) = (here, self.published.digests.get(h))
+                    && d != p
+                {
+                    stale.insert(h.clone(), path.clone());
+                }
+                self.refused.settle(h, here.map(|(_, d)| *d));
+                if here.is_none() {
+                    self.evicted.remove(h);
+                }
+            }
+        }
+
+        let mut pick = Selection::new(self.max_per_pass);
+        for (h, path) in &stale {
+            if !self.refused.contains(h) && self.admits(path) {
+                pick.offer(h.clone(), path.clone());
+            }
+        }
+        let mut after = self.since;
+        let mut scanned = 0;
+        loop {
+            let page = local.page_after(after, PAGE_ROWS).await?;
+            let Some((last, _)) = page.last() else { break };
+            after = *last;
+            scanned += page.len();
+            let full = page.len() as u64 >= PAGE_ROWS;
+            for (_, path) in page {
+                let Some(h) = hash_part(&path) else { continue };
+                if !self.admits(&path) || self.refused.contains(h) || cached.contains(h) || self.evicted.contains(h) {
+                    continue;
+                }
+                pick.offer(h.to_string(), path);
+            }
+            if !full {
+                break;
+            }
+        }
+        let (to_capture, deferred) = pick.finish();
+        Ok(PassPlan {
+            to_capture,
+            stale: stale.into_keys().collect(),
+            scanned,
+            held: self.refused.len(),
+            deferred,
+            unread,
+        })
+    }
+
+    pub fn captured(&mut self, hash: &str, digest: PathDigest) {
+        self.published.record(hash, digest);
+    }
+
+    pub fn refused(&mut self, hash: &str, digest: PathDigest) {
+        self.refused.record(hash, digest);
+    }
+
+    pub async fn enforce_bound(
+        &mut self,
+        storage: &crate::LocalStorage,
+        max_bytes: std::num::NonZeroU64,
+    ) -> Result<crate::EvictResult, crate::CacheError> {
+        enforce_bound(storage, max_bytes, &mut self.evicted).await
+    }
 }
 
 /// Outcome of a capture pass, for the operator-facing line.
@@ -219,6 +481,85 @@ pub struct WatchReport {
     pub held: usize,
     /// Candidates that did not fit this pass.
     pub deferred: usize,
+}
+
+pub mod fixture {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::LocalPaths;
+    use crate::CacheError;
+
+    pub const NAR: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+    pub struct MemPaths {
+        paths: Vec<String>,
+        by_hash: HashMap<String, usize>,
+        lo: AtomicUsize,
+        hi: AtomicUsize,
+    }
+
+    #[must_use]
+    pub fn hash(i: usize) -> String {
+        format!("{i:032}")
+    }
+
+    impl MemPaths {
+        #[must_use]
+        pub fn new(names: &[&str]) -> Self {
+            let paths: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("/nix/store/{}-{n}", hash(i))).collect();
+            Self::of(paths)
+        }
+
+        #[must_use]
+        pub fn sized(n: usize) -> Self {
+            Self::of((0..n).map(|i| format!("/nix/store/{}-p{i}", hash(i))).collect())
+        }
+
+        fn of(paths: Vec<String>) -> Self {
+            let by_hash = (0..paths.len()).map(|i| (hash(i), i)).collect();
+            let hi = AtomicUsize::new(paths.len());
+            Self { paths, by_hash, lo: AtomicUsize::new(0), hi }
+        }
+
+        pub fn show(&self, lo: usize, hi: usize) {
+            self.lo.store(lo, Ordering::Relaxed);
+            self.hi.store(hi.min(self.paths.len()), Ordering::Relaxed);
+        }
+
+        fn visible(&self, i: usize) -> bool {
+            i >= self.lo.load(Ordering::Relaxed) && i < self.hi.load(Ordering::Relaxed)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LocalPaths for MemPaths {
+        async fn high_water(&self) -> Result<i64, CacheError> {
+            Ok(i64::try_from(self.hi.load(Ordering::Relaxed)).unwrap_or(i64::MAX))
+        }
+
+        async fn page_after(&self, after: i64, limit: u64) -> Result<Vec<(i64, String)>, CacheError> {
+            let start = usize::try_from(after).unwrap_or(0).max(self.lo.load(Ordering::Relaxed));
+            let end = self.hi.load(Ordering::Relaxed);
+            Ok((start..end)
+                .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                .map(|i| (i64::try_from(i + 1).unwrap_or(i64::MAX), self.paths[i].clone()))
+                .collect())
+        }
+
+        async fn digests_of(&self, hashes: &[String]) -> Result<Vec<(String, String, Vec<String>)>, CacheError> {
+            Ok(hashes
+                .iter()
+                .filter_map(|h| self.by_hash.get(h).copied())
+                .filter(|i| self.visible(*i))
+                .map(|i| (self.paths[i].clone(), NAR.to_string(), Vec::new()))
+                .collect())
+        }
+
+        async fn contains(&self, hash: &str) -> Result<bool, CacheError> {
+            Ok(self.by_hash.get(hash).is_some_and(|i| self.visible(*i)))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -377,20 +718,95 @@ mod tests {
     fn a_refused_path_yields_its_slot_until_its_record_changes() {
         let refused_record = PathDigest::new(H, []);
         let mut refused = Refused::default();
-        refused.record("a", refused_record.clone());
-        let local: HashMap<String, PathDigest> = [("a".to_string(), refused_record)].into_iter().collect();
-        let held = refused.current(&local);
+        refused.record("a", refused_record);
+        refused.settle("a", Some(refused_record));
+        let held: HashSet<String> = refused.keys().cloned().collect();
         let plan = plan_capture(&v(&["a", "b", "c"]), &set(&[]), &set(&[]), &set(&[]), &held, 1);
         assert_eq!(plan.to_capture, v(&["b"]));
         assert_eq!(plan.deferred, 1);
-        assert_eq!(refused.current(&HashMap::new()), set(&["a"]), "an unread record keeps the refusal");
 
         let std_path = format!("/nix/store/{STD}-rust-std");
-        let repaired: HashMap<String, PathDigest> =
-            [("a".to_string(), PathDigest::new(H, [std_path.as_str()]))].into_iter().collect();
-        let held = refused.current(&repaired);
-        assert!(held.is_empty(), "a changed record is tried again");
-        let plan = plan_capture(&v(&["a", "b", "c"]), &set(&[]), &set(&[]), &set(&[]), &held, 1);
+        refused.settle("a", Some(PathDigest::new(H, [std_path.as_str()])));
+        assert!(refused.is_empty(), "a changed record is tried again");
+        let plan = plan_capture(&v(&["a", "b", "c"]), &set(&[]), &set(&[]), &set(&[]), &set(&[]), 1);
         assert_eq!(plan.to_capture, v(&["a"]));
+    }
+
+    fn storage() -> (tempfile::TempDir, crate::LocalStorage) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = crate::LocalStorage::new(dir.path());
+        (dir, storage)
+    }
+
+    fn planned(plan: &PassPlan) -> Vec<String> {
+        plan.to_capture.iter().map(|(_, p)| p.rsplit('-').next().unwrap().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn derivations_are_not_captured_unless_configured() {
+        let (_d, storage) = storage();
+        let local = fixture::MemPaths::new(&["x", "x.drv"]);
+        let mut off = Watcher::start(&local, true, 10, &crate::config::WatchConfig::default()).await.unwrap();
+        assert_eq!(planned(&off.plan(&local, &storage).await.unwrap()), ["x"]);
+        let on = crate::config::WatchConfig { capture_derivations: true, ..Default::default() };
+        let mut on = Watcher::start(&local, true, 10, &on).await.unwrap();
+        assert_eq!(planned(&on.plan(&local, &storage).await.unwrap()), ["x", "x.drv"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_path_is_not_planned_again_and_is_forgotten_when_it_leaves_the_store() {
+        let (_d, storage) = storage();
+        let local = fixture::MemPaths::new(&["a", "b"]);
+        let mut w = Watcher::start(&local, true, 1, &crate::config::WatchConfig::default()).await.unwrap();
+        let first = w.plan(&local, &storage).await.unwrap();
+        assert_eq!(planned(&first), ["a"]);
+        w.refused(&first.to_capture[0].0, PathDigest::new(fixture::NAR, []));
+        let second = w.plan(&local, &storage).await.unwrap();
+        assert_eq!(planned(&second), ["b"], "the refused path yields its slot");
+        assert_eq!(second.held, 1);
+        local.show(1, 2);
+        let third = w.plan(&local, &storage).await.unwrap();
+        assert_eq!(third.held, 0, "a refusal for a path gone from the store is dropped");
+        assert_eq!(w.retained().held, 0);
+    }
+
+    #[tokio::test]
+    async fn the_held_set_is_capped_oldest_first() {
+        let (_d, storage) = storage();
+        let local = fixture::MemPaths::new(&["a", "b", "c"]);
+        let config = crate::config::WatchConfig { max_held: 2, ..Default::default() };
+        let mut w = Watcher::start(&local, true, 10, &config).await.unwrap();
+        for (h, _) in w.plan(&local, &storage).await.unwrap().to_capture {
+            w.refused(&h, PathDigest::new(fixture::NAR, []));
+        }
+        assert_eq!(w.retained().held, 2);
+        assert_eq!(planned(&w.plan(&local, &storage).await.unwrap()), ["a"], "the oldest refusal is tried again");
+    }
+
+    #[tokio::test]
+    async fn the_default_posture_captures_only_what_appears_after_start() {
+        let (_d, storage) = storage();
+        let local = fixture::MemPaths::new(&["a", "b", "c", "d"]);
+        local.show(0, 2);
+        let mut w = Watcher::start(&local, false, 10, &crate::config::WatchConfig::default()).await.unwrap();
+        assert!(w.plan(&local, &storage).await.unwrap().to_capture.is_empty());
+        local.show(0, 4);
+        let plan = w.plan(&local, &storage).await.unwrap();
+        assert_eq!(planned(&plan), ["c", "d"]);
+        assert_eq!(plan.scanned, 2, "the scan starts at the startup high-water mark");
+    }
+
+    #[tokio::test]
+    async fn a_published_entry_whose_record_changed_is_planned_as_stale() {
+        use crate::StorageBackend as _;
+        let (_d, storage) = storage();
+        let local = fixture::MemPaths::new(&["a"]);
+        let h = fixture::hash(0);
+        storage.put_narinfo(&sui_castore::AdmittedNarInfo::unchecked_fixture(&h, "x")).await.unwrap();
+        let mut w = Watcher::start(&local, false, 10, &crate::config::WatchConfig::default()).await.unwrap();
+        w.captured(&h, PathDigest::new(H, [format!("/nix/store/{STD}-x").as_str()]));
+        let plan = w.plan(&local, &storage).await.unwrap();
+        assert_eq!(plan.stale, set(&[&h]));
+        assert_eq!(planned(&plan), ["a"]);
     }
 }

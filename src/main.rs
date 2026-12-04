@@ -8841,106 +8841,44 @@ async fn main() -> Result<(), CliError> {
                 // exactly — same helper, same reason.
                 let basename =
                     |p: &str| -> String { p.strip_prefix("/nix/store/").unwrap_or(p).to_string() };
-                let hash_of = |p: &str| -> String {
-                    p.strip_prefix("/nix/store/")
-                        .unwrap_or(p)
-                        .split('-')
-                        .next()
-                        .unwrap_or(p)
-                        .to_string()
-                };
 
-                // The baseline decides the whole posture: non-empty => only
-                // capture what appears from now on; empty => backfill.
-                let mut baseline: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                if !initial_reconcile {
-                    let paths =
-                        local.query_all_valid_paths().await.map_err(|e| CliError::Orchestrate {
-                            operation: "cache watch",
-                            message: format!("query_all_valid_paths: {e}"),
-                        })?;
-                    baseline = paths
-                        .iter()
-                        .map(|sp| hash_of(&sp.to_absolute_path()))
-                        .collect();
-                    println!(
-                        "watch: baseline {} path(s) — capturing only what is realized from now on",
-                        baseline.len()
-                    );
-                } else {
+                let paths = NixDbPaths(&local);
+                let mut watcher = sui_cache::watch::Watcher::start(&paths, initial_reconcile, max_per_pass, &cache_config.watch)
+                    .await
+                    .map_err(|e| CliError::Orchestrate { operation: "cache watch", message: format!("high-water mark: {e}") })?;
+                if initial_reconcile {
                     println!("watch: --initial-reconcile — every uncached path is a candidate");
+                } else {
+                    println!(
+                        "watch: baseline at path id {} — capturing only what is realized from now on",
+                        watcher.since()
+                    );
                 }
-
-                let mut published = sui_cache::watch::Published::default();
-                let mut refused = sui_cache::watch::Refused::default();
+                let universe = sui_cache::watch::LocalUniverse(&paths);
                 loop {
-                    let valid = match local.query_all_valid_paths().await {
-                        Ok(v) => v,
+                    let plan = match watcher.plan(&paths, &storage).await {
+                        Ok(p) => p,
                         Err(e) => {
-                            eprintln!("watch: query_all_valid_paths failed: {e}");
+                            eprintln!("watch: scan failed: {e}");
                             if once { break; }
                             tokio::time::sleep(std::time::Duration::from_secs(interval_secs)).await;
                             continue;
                         }
                     };
-                    let by_hash: std::collections::HashMap<String, _> = valid
-                        .iter()
-                        .map(|sp| (hash_of(&sp.to_absolute_path()), sp.clone()))
-                        .collect();
-                    let valid_hashes: Vec<String> = by_hash.keys().cloned().collect();
-                    let universe: std::collections::HashSet<String> = valid_hashes.iter().cloned().collect();
                     let origin = BuildOrigin::read(&local).await;
-
-                    let cached: std::collections::HashSet<String> = storage
-                        .list_narinfos()
-                        .await
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect();
-
-                    // A cached entry whose local record changed since it was
-                    // published (references repaired, hash corrected) is
-                    // stale: re-capture it rather than serve it forever.
-                    published.refresh(&storage, &cached).await;
-                    let local_digests: std::collections::HashMap<String, sui_cache::watch::PathDigest> =
-                        match local.path_digests().await {
-                            Ok(rows) => rows
-                                .iter()
-                                .map(|(p, h, refs)| {
-                                    (hash_of(p), sui_cache::watch::PathDigest::new(h, refs.iter().map(String::as_str)))
-                                })
-                                .collect(),
-                            Err(e) => {
-                                eprintln!("watch: path_digests failed, stale entries not checked this pass: {e}");
-                                std::collections::HashMap::new()
-                            }
-                        };
-                    let stale = sui_cache::watch::stale_cached(published.digests(), &local_digests);
-                    let held = refused.current(&local_digests);
-                    let plan = sui_cache::watch::plan_capture(
-                        &valid_hashes,
-                        &cached,
-                        &stale,
-                        &baseline,
-                        &held,
-                        max_per_pass,
-                    );
                     let mut report = sui_cache::watch::WatchReport {
-                        scanned: valid_hashes.len(),
-                        held: held.len(),
+                        scanned: plan.scanned,
+                        held: plan.held,
                         deferred: plan.deferred,
                         ..Default::default()
                     };
 
-                    for h in &plan.to_capture {
-                        let Some(sp) = by_hash.get(h) else { continue };
-                        let path = sp.to_absolute_path();
-                        // A missing path-info is a SKIP with a reason, never a
-                        // push with empty References — a narinfo claiming no
-                        // references makes nix substitute the path and stop,
-                        // leaving its runtime deps absent.
-                        let info = match local.query_path_info(sp).await {
+                    for (h, path) in &plan.to_capture {
+                        let Ok(sp) = sui_compat::store_path::StorePath::from_absolute_path(path) else {
+                            report.failed += 1;
+                            continue;
+                        };
+                        let info = match local.query_path_info(&sp).await {
                             Ok(Some(i)) => i,
                             _ => {
                                 report.failed += 1;
@@ -8951,18 +8889,16 @@ async fn main() -> Result<(), CliError> {
                             info.references.iter().map(|r| basename(r)).collect();
                         let deriver = info.deriver.as_deref().map(basename);
                         let provenance = origin.provenance(&info);
+                        let digest = sui_cache::watch::PathDigest::new(&info.nar_hash, info.references.iter().map(String::as_str));
                         match sui_cache::push::push_path(
-                            &storage, &signer, &path, h, &references, deriver.as_deref(), codec, &universe,
+                            &storage, &signer, path, h, &references, deriver.as_deref(), codec, &universe,
                             Some(&provenance),
                         )
                         .await
                         {
                             Ok(_) => {
-                                published.record(
-                                    h,
-                                    sui_cache::watch::PathDigest::new(&info.nar_hash, info.references.iter().map(String::as_str)),
-                                );
-                                if stale.contains(h) {
+                                watcher.captured(h, digest);
+                                if plan.stale.contains(h) {
                                     report.recaptured += 1;
                                 } else {
                                     report.captured += 1;
@@ -8972,19 +8908,18 @@ async fn main() -> Result<(), CliError> {
                                 eprintln!("watch: capture {path} failed: {e}");
                                 report.failed += 1;
                                 if matches!(e, sui_cache::CacheError::Refused(_)) {
-                                    refused.record(
-                                        h,
-                                        sui_cache::watch::PathDigest::new(&info.nar_hash, info.references.iter().map(String::as_str)),
-                                    );
+                                    watcher.refused(h, digest);
                                 }
                             }
                         }
                     }
 
+                    let retained = watcher.retained();
                     tracing::info!(
                         target: "sui::cache_watch",
                         scanned = report.scanned, captured = report.captured, recaptured = report.recaptured,
-                        stale = stale.len(), failed = report.failed, held = report.held, deferred = report.deferred,
+                        stale = plan.stale.len(), failed = report.failed, held = report.held, deferred = report.deferred,
+                        unread = plan.unread, published = retained.published, evicted = retained.evicted,
                         "cache watch pass",
                     );
                     if report.captured > 0 || report.recaptured > 0 || report.failed > 0 || report.deferred > 0 {
@@ -8994,7 +8929,7 @@ async fn main() -> Result<(), CliError> {
                         );
                     }
                     if let Some(max) = max_size_bytes {
-                        match sui_cache::watch::enforce_bound(&storage, max, &mut baseline).await {
+                        match watcher.enforce_bound(&storage, max).await {
                             Ok(bound) if bound.nars_evicted > 0 || bound.failed > 0 => println!(
                                 "watch: evicted {} NAR(s) and {} narinfo(s), freed {} bytes, {} bytes held, {} failed",
                                 bound.nars_evicted, bound.evicted.len(), bound.bytes_freed, bound.bytes_after, bound.failed
@@ -9610,6 +9545,31 @@ async fn doctor() -> Result<(), CliError> {
     }
     println!("{} checks passed", checks.len());
     Ok(())
+}
+
+struct NixDbPaths<'a>(&'a LocalStore);
+
+fn watch_err(e: impl std::fmt::Display) -> sui_cache::CacheError {
+    sui_cache::CacheError::Io(std::io::Error::other(e.to_string()))
+}
+
+#[async_trait::async_trait]
+impl sui_cache::watch::LocalPaths for NixDbPaths<'_> {
+    async fn high_water(&self) -> Result<i64, sui_cache::CacheError> {
+        self.0.max_path_id().await.map_err(watch_err)
+    }
+
+    async fn page_after(&self, after: i64, limit: u64) -> Result<Vec<(i64, String)>, sui_cache::CacheError> {
+        self.0.paths_after(after, limit).await.map_err(watch_err)
+    }
+
+    async fn digests_of(&self, hashes: &[String]) -> Result<Vec<(String, String, Vec<String>)>, sui_cache::CacheError> {
+        self.0.path_digests_of(hashes).await.map_err(watch_err)
+    }
+
+    async fn contains(&self, hash: &str) -> Result<bool, sui_cache::CacheError> {
+        self.0.path_of_hash(hash).await.map(|p| p.is_some()).map_err(watch_err)
+    }
 }
 
 /// Which engine registered each path in this store, as the store records it:

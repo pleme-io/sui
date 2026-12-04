@@ -91,6 +91,22 @@ pub struct CacheConfig {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_size_bytes: Option<std::num::NonZeroU64>,
+
+    #[serde(default)]
+    pub watch: WatchConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchConfig {
+    pub capture_derivations: bool,
+    pub max_held: usize,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self { capture_derivations: false, max_held: 4096 }
+    }
 }
 
 impl Default for CacheConfig {
@@ -140,6 +156,7 @@ impl TieredConfig for CacheConfig {
             upload_keys: Vec::new(),
             sign_unauthenticated_uploads: false,
             max_size_bytes: None,
+            watch: WatchConfig::default(),
         }
     }
 
@@ -183,6 +200,14 @@ mod tests {
     }
 
     #[test]
+    fn the_watch_skips_derivations_unless_asked() {
+        assert!(!CacheConfig::default().watch.capture_derivations);
+        let set: CacheConfig = serde_json::from_str(r#"{"watch": {"capture_derivations": true}}"#).unwrap();
+        assert!(set.watch.capture_derivations);
+        assert_eq!(set.watch.max_held, WatchConfig::default().max_held);
+    }
+
+    #[test]
     fn default_backend_is_local() {
         let config = CacheConfig::default();
         assert!(matches!(config.backend, BackendConfig::Local { .. }));
@@ -214,6 +239,7 @@ mod tests {
             upload_keys: vec!["ci-1:AAAA".to_string()],
             sign_unauthenticated_uploads: false,
             max_size_bytes: std::num::NonZeroU64::new(1024),
+            watch: WatchConfig { capture_derivations: true, max_held: 7 },
         };
         let json = serde_json::to_string_pretty(&config).unwrap();
         let parsed: CacheConfig = serde_json::from_str(&json).unwrap();

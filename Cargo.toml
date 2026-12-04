@@ -427,6 +427,7 @@ name = "sui"
 path = "src/main.rs"
 
 [dependencies]
+async-trait.workspace = true
 gen-nix.workspace = true
 kazari = { package = "pleme-io-kazari", version = "0.2.5" }
 # `wait4`, for a child's peak RSS (src/child_usage.rs, the one seam).
