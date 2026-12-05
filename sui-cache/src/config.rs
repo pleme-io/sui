@@ -94,6 +94,21 @@ pub struct CacheConfig {
 
     #[serde(default)]
     pub watch: WatchConfig,
+
+    #[serde(default)]
+    pub push: PushConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PushConfig {
+    pub presence_concurrency: std::num::NonZeroUsize,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self { presence_concurrency: std::num::NonZeroUsize::new(32).expect("32 is not zero") }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +172,7 @@ impl TieredConfig for CacheConfig {
             sign_unauthenticated_uploads: false,
             max_size_bytes: None,
             watch: WatchConfig::default(),
+            push: PushConfig::default(),
         }
     }
 
@@ -208,6 +224,14 @@ mod tests {
     }
 
     #[test]
+    fn presence_checks_run_concurrently_by_default_and_zero_is_not_a_bound() {
+        assert_eq!(CacheConfig::default().push.presence_concurrency.get(), 32);
+        let set: CacheConfig = serde_json::from_str(r#"{"push": {"presence_concurrency": 64}}"#).unwrap();
+        assert_eq!(set.push.presence_concurrency.get(), 64);
+        assert!(serde_json::from_str::<CacheConfig>(r#"{"push": {"presence_concurrency": 0}}"#).is_err());
+    }
+
+    #[test]
     fn default_backend_is_local() {
         let config = CacheConfig::default();
         assert!(matches!(config.backend, BackendConfig::Local { .. }));
@@ -240,12 +264,14 @@ mod tests {
             sign_unauthenticated_uploads: false,
             max_size_bytes: std::num::NonZeroU64::new(1024),
             watch: WatchConfig { capture_derivations: true, max_held: 7 },
+            push: PushConfig { presence_concurrency: std::num::NonZeroUsize::new(5).unwrap() },
         };
         let json = serde_json::to_string_pretty(&config).unwrap();
         let parsed: CacheConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.listen, "127.0.0.1:8080");
         assert_eq!(parsed.priority, 30);
         assert_eq!(parsed.max_size_bytes, config.max_size_bytes);
+        assert_eq!(parsed.push, config.push);
         assert!(!parsed.want_mass_query);
         assert!(parsed.require_sigs);
         assert_eq!(parsed.upload_keys, vec!["ci-1:AAAA".to_string()]);

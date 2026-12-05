@@ -8601,7 +8601,8 @@ async fn main() -> Result<(), CliError> {
                 // under the same codec. Unset SUI_CACHE_TIER → zstd -12, the
                 // measured fast path; a bandwidth-bound origin points the var
                 // at a YAML naming `{ codec: xz, level: 6 }`.
-                let nar_codec = sui_cache::CacheConfig::resolve().nar_codec;
+                let cache_config = sui_cache::CacheConfig::resolve();
+                let nar_codec = cache_config.nar_codec;
                 let key_str = std::fs::read_to_string(&signing_key).map_err(|e| CliError::Orchestrate {
                     operation: "cache push",
                     message: format!("read signing key: {e}"),
@@ -8677,16 +8678,41 @@ async fn main() -> Result<(), CliError> {
                     .map(sui_compat::store_path::StorePath::hash)
                     .collect();
                 let origin = BuildOrigin::read(&local).await;
+                let narinfo_hash = |path: &str| -> String {
+                    path.strip_prefix("/nix/store/")
+                        .unwrap_or(path)
+                        .split('-')
+                        .next()
+                        .unwrap_or(path)
+                        .to_string()
+                };
+                let mut presence = match &remote {
+                    Some(remote) => {
+                        let hashes = targets.iter().map(|sp| narinfo_hash(&sp.to_absolute_path())).collect();
+                        remote.presence(hashes, cache_config.push.presence_concurrency).await
+                    }
+                    None => std::collections::HashMap::new(),
+                };
 
                 for sp in &targets {
                     let path = sp.to_absolute_path();
-                    let hash = path
-                        .strip_prefix("/nix/store/")
-                        .unwrap_or(&path)
-                        .split('-')
-                        .next()
-                        .unwrap_or(&path)
-                        .to_string();
+                    let hash = narinfo_hash(&path);
+
+                    if remote.is_some() {
+                        match presence.remove(&hash) {
+                            Some(Ok(true)) => {
+                                println!("present {path}");
+                                present += 1;
+                                continue;
+                            }
+                            Some(Err(e)) => {
+                                eprintln!("error pushing {path}: {e}");
+                                failed += 1;
+                                continue;
+                            }
+                            Some(Ok(false)) | None => {}
+                        }
+                    }
 
                     // Missing path info is a SKIP with a reason, never a
                     // silent push with empty references — the whole point
@@ -8726,7 +8752,7 @@ async fn main() -> Result<(), CliError> {
                     let provenance = origin.provenance(&info);
 
                     if let Some(remote) = &remote {
-                        match sui_cache::remote::push_path_remote(
+                        match sui_cache::remote::upload_path_remote(
                             remote,
                             &signer,
                             &path,
@@ -8739,11 +8765,7 @@ async fn main() -> Result<(), CliError> {
                         )
                         .await
                         {
-                            Ok(sui_cache::remote::RemoteOutcome::Present) => {
-                                println!("present {path}");
-                                present += 1;
-                            }
-                            Ok(sui_cache::remote::RemoteOutcome::Pushed(_)) => {
+                            Ok(_) => {
                                 println!("pushed {path} -> {}", remote.base_url());
                                 pushed += 1;
                             }

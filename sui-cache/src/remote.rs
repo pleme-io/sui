@@ -77,6 +77,22 @@ impl RemoteCache {
         }
     }
 
+    pub async fn presence(
+        &self,
+        hashes: Vec<String>,
+        concurrency: std::num::NonZeroUsize,
+    ) -> std::collections::HashMap<String, Result<bool, RemoteError>> {
+        use futures::StreamExt;
+        futures::stream::iter(hashes)
+            .map(|hash| async move {
+                let answer = self.has_narinfo(&hash).await;
+                (hash, answer)
+            })
+            .buffer_unordered(concurrency.get())
+            .collect()
+            .await
+    }
+
     pub async fn put_nar(&self, nar_url: &str, data: Vec<u8>) -> Result<(), RemoteError> {
         self.put(format!("{}/{nar_url}", self.base), data).await
     }
@@ -127,7 +143,24 @@ pub async fn push_path_remote(
     if remote.has_narinfo(hash).await? {
         return Ok(RemoteOutcome::Present);
     }
+    upload_path_remote(
+        remote, signer, store_path, hash, references, deriver, codec, universe, provenance,
+    )
+    .await
+    .map(RemoteOutcome::Pushed)
+}
 
+pub async fn upload_path_remote(
+    remote: &RemoteCache,
+    signer: &CacheSigner,
+    store_path: &str,
+    hash: &str,
+    references: &[String],
+    deriver: Option<&str>,
+    codec: NarCodec,
+    universe: &dyn sui_castore::RefUniverse,
+    provenance: Option<&sui_compat::narinfo::Provenance>,
+) -> Result<PushResult, RemoteError> {
     let stage_err = |source: CacheError| RemoteError::Stage {
         hash: hash.to_string(),
         source,
@@ -162,7 +195,7 @@ pub async fn push_path_remote(
     remote.put_narinfo(hash, &narinfo).await?;
     stage.close().map_err(|e| stage_err(CacheError::Io(e)))?;
 
-    Ok(RemoteOutcome::Pushed(result))
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -334,6 +367,137 @@ mod tests {
             "{err}"
         );
         assert!(!remote.has_narinfo("rmt0").await.unwrap());
+    }
+
+    #[derive(Default)]
+    struct Probe {
+        in_flight: std::sync::atomic::AtomicUsize,
+        peak: std::sync::atomic::AtomicUsize,
+        served: std::sync::atomic::AtomicUsize,
+    }
+
+    async fn spawn_probe(delay: std::time::Duration) -> (String, Arc<Probe>) {
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        use std::sync::atomic::Ordering;
+        let probe = Arc::new(Probe::default());
+        let app = axum::Router::new()
+            .route(
+                "/{file}",
+                axum::routing::get(
+                    move |State(p): State<Arc<Probe>>, Path(file): Path<String>| async move {
+                        let now = p.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        p.peak.fetch_max(now, Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        p.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        p.served.fetch_add(1, Ordering::SeqCst);
+                        let hash = file.trim_end_matches(".narinfo");
+                        if hash.starts_with("have") {
+                            StatusCode::OK
+                        } else if hash.starts_with("fault") {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else if hash.starts_with("busy") {
+                            StatusCode::SERVICE_UNAVAILABLE
+                        } else {
+                            StatusCode::NOT_FOUND
+                        }
+                    },
+                ),
+            )
+            .with_state(probe.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), probe)
+    }
+
+    fn width(n: usize) -> std::num::NonZeroUsize {
+        std::num::NonZeroUsize::new(n).unwrap()
+    }
+
+    #[tokio::test]
+    async fn presence_checks_run_concurrently_up_to_the_configured_bound() {
+        let (url, probe) = spawn_probe(std::time::Duration::from_millis(100)).await;
+        let remote = RemoteCache::new(&url).unwrap();
+        let hashes: Vec<String> = (0..64)
+            .map(|i| if i % 2 == 0 { format!("have{i}") } else { format!("miss{i}") })
+            .collect();
+
+        let started = std::time::Instant::now();
+        let answers = remote.presence(hashes.clone(), width(16)).await;
+        let elapsed = started.elapsed();
+
+        let peak = probe.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(peak, 16, "presence must hold exactly the configured width in flight, held {peak}");
+        assert!(elapsed < std::time::Duration::from_millis(1600), "64 checks at 100 ms took {elapsed:?}");
+        assert_eq!(answers.len(), 64);
+        for h in &hashes {
+            let present = *answers[h].as_ref().unwrap();
+            assert_eq!(present, h.starts_with("have"), "{h}");
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_with_width_one_is_sequential() {
+        let (url, probe) = spawn_probe(std::time::Duration::from_millis(5)).await;
+        let remote = RemoteCache::new(&url).unwrap();
+        let hashes: Vec<String> = (0..8).map(|i| format!("miss{i}")).collect();
+        let answers = remote.presence(hashes, width(1)).await;
+        assert_eq!(answers.len(), 8);
+        assert_eq!(probe.peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn presence_on_no_hashes_asks_nothing() {
+        let (url, probe) = spawn_probe(std::time::Duration::ZERO).await;
+        let remote = RemoteCache::new(&url).unwrap();
+        assert!(remote.presence(Vec::new(), width(32)).await.is_empty());
+        assert_eq!(probe.served.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_error_response_is_an_error_never_present_or_absent() {
+        let (url, _probe) = spawn_probe(std::time::Duration::ZERO).await;
+        let remote = RemoteCache::new(&url).unwrap();
+        let answers = remote
+            .presence(vec!["fault0".into(), "busy0".into(), "have0".into(), "miss0".into()], width(4))
+            .await;
+        assert!(matches!(answers["fault0"], Err(RemoteError::Status { status: 500, .. })), "{:?}", answers["fault0"]);
+        assert!(matches!(answers["busy0"], Err(RemoteError::Status { status: 503, .. })), "{:?}", answers["busy0"]);
+        assert!(matches!(answers["have0"], Ok(true)));
+        assert!(matches!(answers["miss0"], Ok(false)));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_cache_is_an_error_never_present() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let remote = RemoteCache::new(&format!("http://{addr}")).unwrap();
+        let answers = remote.presence(vec!["have0".into()], width(4)).await;
+        assert!(matches!(answers["have0"], Err(RemoteError::Transport { .. })), "{:?}", answers["have0"]);
+    }
+
+    #[tokio::test]
+    async fn a_push_against_an_erroring_cache_fails_rather_than_reporting_present() {
+        let (url, _probe) = spawn_probe(std::time::Duration::ZERO).await;
+        let remote = RemoteCache::new(&url).unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let store_path = fake_store_path(store_dir.path());
+        let err = push_path_remote(
+            &remote,
+            &CacheSigner::generate("ci-1".to_string()),
+            &store_path,
+            "fault1",
+            &[],
+            None,
+            NarCodec::default(),
+            &std::collections::BTreeSet::<String>::new(),
+            None,
+        )
+        .await
+        .expect_err("a 500 on the presence check must fail the push");
+        assert!(matches!(err, RemoteError::Status { status: 500, .. }), "{err}");
     }
 
     #[test]
