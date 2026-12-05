@@ -27,10 +27,13 @@ jobs:
       bump-type: ${{ inputs.bump-type || 'patch' }}
     secrets: inherit
 
+  resolve:
+    uses: pleme-io/substrate/.github/workflows/runner-resolve.yml@main
+
   binaries:
-    needs: release
+    needs: [release, resolve]
     if: needs.release.outputs.bumped == 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.resolve.outputs.runner }}
     permissions:
       actions: write
     steps:
