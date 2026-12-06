@@ -41,7 +41,7 @@ pub use nar_refs::{
 };
 pub use nar_stream::{
     bytes_stream, collect_nar, empty_stream, file_stream, spool_or_buffer, whole_value_stream,
-    BytesNarSource, FileNarSource, NarSource, NarStream, SpooledNarSource,
+    BytesNarSource, FileNarSource, NarSource, NarSpool, NarStream, SpooledNarSource,
     DEFAULT_INGEST_MEMORY_CAP, NAR_CHUNK_BYTES,
 };
 pub use pg::{PgCacheConn, PgStorageBackend, PgTable};

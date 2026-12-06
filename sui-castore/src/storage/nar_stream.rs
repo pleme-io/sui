@@ -304,6 +304,56 @@ where
     }))
 }
 
+/// A spool file being written in place, deleted unless it is
+/// [sealed](NarSpool::seal) into a [`SpooledNarSource`] that then owns it.
+///
+/// The synchronous write side of [`spool_or_buffer`], for a producer that
+/// writes the NAR through [`std::io::Write`] (a NAR dump, an encoder) and must
+/// never hold it whole.
+#[derive(Debug)]
+pub struct NarSpool {
+    file: std::io::BufWriter<std::fs::File>,
+    len: u64,
+    guard: SpoolGuard,
+}
+
+impl NarSpool {
+    /// Create a fresh spool file in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the file cannot be created.
+    pub fn create(dir: &Path) -> Result<Self, StoreError> {
+        let path = spool_path(dir);
+        let file = std::fs::File::create(&path).map_err(StoreError::Io)?;
+        Ok(Self { file: std::io::BufWriter::new(file), len: 0, guard: SpoolGuard(path) })
+    }
+
+    /// Flush the bytes written and hand the file to a re-openable source.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] when the final flush fails.
+    pub fn seal(self) -> Result<SpooledNarSource, StoreError> {
+        let Self { file, len, guard } = self;
+        let file = file.into_inner().map_err(|e| StoreError::Io(e.into_error()))?;
+        drop(file);
+        Ok(SpooledNarSource { inner: FileNarSource::with_len(&guard.0, len), _guard: guard })
+    }
+}
+
+impl std::io::Write for NarSpool {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = std::io::Write::write(&mut self.file, buf)?;
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.file)
+    }
+}
+
 /// A unique spool path. Unique per call, not per key: concurrent uploads of the
 /// same content-addressed key are routine, and a shared name would have them
 /// interleave into one file.

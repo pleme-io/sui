@@ -28,7 +28,7 @@ pub use storage::{
     spool_or_buffer,
     whole_value_stream, BytesNarSource,
     FileNarSource, LocalStorage, MemNarRefIndex, NarRefIndex, NarRefKey, NarRefScan, NarResidency,
-    NarSource, NarStream, PgCacheConn, PgStorageBackend, PgTable, RedisBackend, RedisConn,
+    NarSource, NarSpool, NarStream, PgCacheConn, PgStorageBackend, PgTable, RedisBackend, RedisConn,
     S3Storage, SpooledNarSource, StorageBackend, StorageIndex, TieredBackend, TieredTier,
     WritePolicy, DEFAULT_INGEST_MEMORY_CAP, NAR_CHUNK_BYTES, NAR_REF_PREFIX, TIERED_BACKEND_TIER,
 };

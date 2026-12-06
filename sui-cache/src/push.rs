@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 use sui_compat::nar::NarWriter;
 use sui_compat::narinfo::NarInfo;
 
+use sui_castore::NarSource;
+
 use crate::CacheError;
 use crate::StorageBackend;
 use crate::signing::CacheSigner;
@@ -36,13 +38,13 @@ pub struct PushResult {
 
 /// Push a store path to the binary cache.
 ///
-/// 1. Dump the path as NAR
-/// 2. Hash the uncompressed NAR (sha256)
-/// 3. Compress under `codec`
-/// 4. Hash the compressed NAR (sha256)
-/// 5. Build narinfo metadata
-/// 6. Sign the narinfo
-/// 7. Upload NAR blob and narinfo
+/// 1. Dump the path as NAR, streamed through the sha256 of the uncompressed
+///    bytes, the `codec` encoder and the sha256 of the compressed bytes into a
+///    spool file in `TMPDIR`, so no copy of the NAR is ever resident
+/// 2. Build narinfo metadata
+/// 3. Sign the narinfo
+/// 4. Admit it against the spooled bytes
+/// 5. Upload NAR blob and narinfo
 ///
 /// The `store_path` should be an absolute path like `/nix/store/abc-hello-1.0`.
 /// The `hash` is the 32-character store path hash (the `abc` part).
@@ -84,27 +86,21 @@ pub async fn push_path(
         return Err(CacheError::PathNotFound(store_path.to_string()));
     }
 
-    // 1. Dump to NAR.
-    let nar_data = dump_path_to_nar(path)?;
-
-    // 2. Hash uncompressed NAR.
-    let nar_hash = sha256_hex(&nar_data);
-    let nar_size = nar_data.len() as u64;
-
-    // 3. Compress. ONE codec value drives the bytes, the suffix and the
-    //    narinfo field below — see `NarCodec`.
-    let compressed = codec.compress(&nar_data)?;
-    let compressed_size = compressed.len() as u64;
-
-    // 4. Hash compressed NAR.
-    let file_hash = sha256_hex(&compressed);
+    let spool = sui_castore::NarSpool::create(&std::env::temp_dir())?;
+    let mut nar = Sha256Tee::new(codec.encoding_writer(Sha256Tee::new(spool))?);
+    NarWriter::write_path(&mut nar, path)
+        .map_err(|e| CacheError::Io(std::io::Error::other(format!("NAR dump failed: {e}"))))?;
+    let (encoder, nar_digest, nar_size) = nar.finish();
+    let (spool, file_digest, compressed_size) = encoder.finish()?.finish();
+    let spool = spool.seal()?;
+    let nar_hash = lower_hex(&nar_digest);
+    let file_hash = lower_hex(&file_digest);
 
     // 5. Build narinfo. The NAR is keyed by its own content (FileHash), as
     //    cppnix keys it, never by the store hash: two builders' bytes for one
     //    store path then live at two URLs and cannot overwrite each other
     //    under a narinfo that describes the other. Entries written under the
     //    old `nar/<store-hash>` layout stay readable; their URL is theirs.
-    let file_digest: [u8; 32] = Sha256::digest(&compressed).into();
     let nar_url = sui_castore::content_keyed_nar_path(&file_digest, codec.url_suffix());
     let narinfo = NarInfo {
         store_path: store_path.to_string(),
@@ -131,8 +127,8 @@ pub async fn push_path(
 
     // 7. Admit against the bytes, then upload: nothing reaches the cache
     //    unless its hashes and references match what was dumped.
-    let admitted = sui_castore::admit_bytes(hash, &narinfo.serialize(), &compressed, universe).await?;
-    storage.put_nar(&nar_url, &compressed).await?;
+    let admitted = sui_castore::admit(hash, &narinfo.serialize(), Some(spool.open().await?), universe).await?;
+    storage.put_nar_stream(&nar_url, &spool).await?;
     storage.put_narinfo(&admitted).await?;
 
     Ok(PushResult {
@@ -153,12 +149,73 @@ pub fn publisher_provenance(host: &str, engine: sui_compat::narinfo::BuildEngine
     }
 }
 
-/// Dump a filesystem path to NAR format in memory.
-fn dump_path_to_nar(path: &Path) -> Result<Vec<u8>, CacheError> {
-    let mut buf = Vec::new();
-    NarWriter::write_path(&mut buf, path)
-        .map_err(|e| CacheError::Io(std::io::Error::other(format!("NAR dump failed: {e}"))))?;
-    Ok(buf)
+/// A [`Write`] pass-through that records the sha256 and length of every
+/// byte the sink accepted.
+struct Sha256Tee<W> {
+    sink: W,
+    sha: Sha256,
+    len: u64,
+}
+
+impl<W> Sha256Tee<W> {
+    fn new(sink: W) -> Self {
+        Self { sink, sha: Sha256::new(), len: 0 }
+    }
+
+    fn finish(self) -> (W, [u8; 32], u64) {
+        (self.sink, self.sha.finalize().into(), self.len)
+    }
+}
+
+impl<W: Write> Write for Sha256Tee<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.sink.write(buf)?;
+        self.sha.update(&buf[..n]);
+        self.len += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sink.flush()
+    }
+}
+
+/// A NAR encoder writing into `W` under one [`NarCodec`].
+pub enum NarEncoder<W: Write> {
+    /// zstd.
+    Zstd(zstd::stream::write::Encoder<'static, W>),
+    /// xz.
+    Xz(xz2::write::XzEncoder<W>),
+}
+
+impl<W: Write> NarEncoder<W> {
+    /// End the compressed stream and return the sink.
+    ///
+    /// # Errors
+    ///
+    /// [`CacheError::Io`] if the final frame cannot be written.
+    pub fn finish(self) -> Result<W, CacheError> {
+        match self {
+            Self::Zstd(enc) => enc.finish().map_err(CacheError::Io),
+            Self::Xz(enc) => enc.finish().map_err(CacheError::Io),
+        }
+    }
+}
+
+impl<W: Write> Write for NarEncoder<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Zstd(enc) => enc.write(buf),
+            Self::Xz(enc) => enc.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Zstd(enc) => enc.flush(),
+            Self::Xz(enc) => enc.flush(),
+        }
+    }
 }
 
 /// How a NAR is packed for the cache.
@@ -434,7 +491,8 @@ impl NarCodec {
         }
     }
 
-    /// Compress a NAR under this codec.
+    /// An encoder that packs what is written into `sink` under this codec,
+    /// holding no more than the codec's own window.
     ///
     /// zstd runs multithreaded across the machine's cores; `workers(0)` asks
     /// the library for one worker per core. A failure to enable threading is
@@ -444,30 +502,32 @@ impl NarCodec {
     /// # Errors
     ///
     /// [`CacheError::Io`] if the encoder cannot be built or the write fails.
-    /// The level cannot be the cause: it is bounded at construction.
-    pub fn compress(self, data: &[u8]) -> Result<Vec<u8>, CacheError> {
+    /// The level cannot be the cause: it is bounded at construction, so the
+    /// unwrap inside `XzEncoder::new` cannot be reached.
+    pub fn encoding_writer<W: Write>(self, sink: W) -> Result<NarEncoder<W>, CacheError> {
         match self {
             Self::Zstd { level } => {
-                let mut out = Vec::new();
-                let mut enc = zstd::Encoder::new(&mut out, level.get()).map_err(CacheError::Io)?;
+                let mut enc = zstd::Encoder::new(sink, level.get()).map_err(CacheError::Io)?;
                 let _ = enc.multithread(
                     u32::try_from(std::thread::available_parallelism().map_or(1, usize::from))
                         .unwrap_or(1),
                 );
-                enc.write_all(data).map_err(CacheError::Io)?;
-                enc.finish().map_err(CacheError::Io)?;
-                Ok(out)
+                Ok(NarEncoder::Zstd(enc))
             }
-            Self::Xz { level } => {
-                let mut out = Vec::new();
-                // `level.get()` is bounded to 0..=9 by construction — the
-                // unwrap inside `XzEncoder::new` cannot be reached.
-                let mut enc = xz2::write::XzEncoder::new(&mut out, level.get());
-                enc.write_all(data).map_err(CacheError::Io)?;
-                enc.finish().map_err(CacheError::Io)?;
-                Ok(out)
-            }
+            Self::Xz { level } => Ok(NarEncoder::Xz(xz2::write::XzEncoder::new(sink, level.get()))),
         }
+    }
+
+    /// Compress a whole NAR under this codec, through
+    /// [`encoding_writer`](Self::encoding_writer).
+    ///
+    /// # Errors
+    ///
+    /// As [`encoding_writer`](Self::encoding_writer), or when the write fails.
+    pub fn compress(self, data: &[u8]) -> Result<Vec<u8>, CacheError> {
+        let mut enc = self.encoding_writer(Vec::new())?;
+        enc.write_all(data).map_err(CacheError::Io)?;
+        enc.finish()
     }
 
     /// Decompress a NAR packed under this codec.
@@ -515,11 +575,10 @@ impl NarCodec {
     }
 }
 
-/// Compute SHA-256 hash and return lowercase hex.
-fn sha256_hex(data: &[u8]) -> String {
-    let digest = Sha256::digest(data);
+/// Lowercase hex of a digest.
+fn lower_hex(digest: &[u8]) -> String {
     let mut s = String::with_capacity(64);
-    for b in digest.as_slice() {
+    for b in digest {
         use std::fmt::Write;
         let _ = write!(s, "{b:02x}");
     }
@@ -529,6 +588,51 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sha256_hex(data: &[u8]) -> String {
+        lower_hex(&Sha256::digest(data))
+    }
+
+    #[tokio::test]
+    async fn a_streamed_push_stores_the_bytes_a_whole_buffer_push_would() {
+        let store_dir = tempfile::tempdir().unwrap();
+        let fake_store = store_dir.path().join("nix/store/abc-multiblock-1.0");
+        std::fs::create_dir_all(&fake_store).unwrap();
+        let body: Vec<u8> = (0..6 * 1024 * 1024u32).map(|i| (i % 31 + i / 65536 % 7) as u8).collect();
+        std::fs::write(fake_store.join("blob"), &body).unwrap();
+        std::fs::write(fake_store.join("small"), b"x").unwrap();
+        let mut whole = Vec::new();
+        NarWriter::write_path(&mut whole, &fake_store).unwrap();
+
+        for codec in codecs() {
+            let cache_dir = tempfile::tempdir().unwrap();
+            let storage = crate::LocalStorage::new(cache_dir.path());
+            let signer = CacheSigner::generate("test-cache".to_string());
+            let pushed = push_path(
+                &storage,
+                &signer,
+                fake_store.to_str().unwrap(),
+                "abc",
+                &[],
+                None,
+                codec,
+                &std::collections::BTreeSet::<String>::new(),
+                None,
+            )
+            .await
+            .unwrap();
+            let packed = codec.compress(&whole).unwrap();
+            let info = NarInfo::parse(&storage.get_narinfo("abc").await.unwrap().unwrap()).unwrap();
+            let file_digest: [u8; 32] = Sha256::digest(&packed).into();
+            assert_eq!(info.url, sui_castore::content_keyed_nar_path(&file_digest, codec.url_suffix()), "{codec:?}");
+            assert_eq!(info.file_hash, format!("sha256:{}", sha256_hex(&packed)), "{codec:?}");
+            assert_eq!(info.file_size, packed.len() as u64, "{codec:?}");
+            assert_eq!(info.nar_hash, format!("sha256:{}", sha256_hex(&whole)), "{codec:?}");
+            assert_eq!(info.nar_size, whole.len() as u64, "{codec:?}");
+            assert_eq!(pushed.compressed_size, packed.len() as u64, "{codec:?}");
+            assert_eq!(storage.get_nar(&info.url).await.unwrap().unwrap(), packed, "{codec:?}");
+        }
+    }
     use crate::LocalStorage;
     use crate::signing::CacheSigner;
 
