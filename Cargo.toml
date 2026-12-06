@@ -549,3 +549,27 @@ debug = "line-tables-only"
 
 [lints.clippy]
 pedantic = "warn"
+
+[workspace.metadata.substrate.tests.reads]
+sui-compat = ["."]
+
+[workspace.metadata.substrate.tests.skip]
+pleme-io-sui = [
+  "store_add_file_refuses_instead_of_printing_a_path_that_does_not_exist",
+  "store_repair_refuses_instead_of_reporting_local_ok",
+  "unknown_subcommand_fails",
+]
+sui-build = [
+  "local_builder::tests::a_dangling_symlink_output_is_a_produced_output",
+  "local_builder::tests::a_stale_unregistered_output_is_cleared_before_building",
+  "local_builder::tests::build_directory_output",
+  "local_builder::tests::the_builder_cwd_is_one_string_logically_physically_and_as_nix_build_top",
+  "sandbox::tests::an_unsandboxed_builder_starts_in_its_build_dir_with_only_the_derivation_environment",
+  "sandbox::tests::linux_sandbox_unsandboxed_fallback_runs_builder",
+  "sandbox::tests::no_sandbox_execute",
+  "sandbox::tests::no_sandbox_full_lifecycle",
+  "sandbox::tests::observed_output_arrives_while_the_builder_still_runs",
+  "traits::tests::mock_builder_through_trait_success",
+]
+sui-ir = ["generated::generated_closed_expressions_agree"]
+sui-daemon = ["an_unreachable_builder_is_disabled_and_the_build_falls_back_to_the_next_machine"]

@@ -7318,6 +7318,8 @@ async fn main() -> Result<(), CliError> {
             sui::api::serve(&listen, &grpc_listen).await?;
         }
 
+        Commands::Store { command: StoreCommands::Serve { write } } => store_serve(write).await?,
+
         Commands::Store { command } => {
             let store = open_store().await?;
             match command {
@@ -7554,7 +7556,7 @@ async fn main() -> Result<(), CliError> {
                     store_make_content_addressed(&mp)?;
                 }
                 StoreCommands::Ping => { store_ping().await?; }
-                StoreCommands::Serve { write } => { store_serve(write).await?; }
+                StoreCommands::Serve { .. } => unreachable!("store serve is dispatched before the local store opens"),
                 StoreCommands::AddPath { path: p, name } => {
                     store_add_path(&p, name.as_deref()).await?;
                 }

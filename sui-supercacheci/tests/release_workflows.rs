@@ -63,7 +63,17 @@ fn the_release_stays_on_a_hosted_runner() {
 fn a_new_tag_dispatches_the_binary_release() {
     let w = workflow("auto-release.yml");
     let job = at(&w, &["jobs", "binaries"]);
-    assert_eq!(text(job, &["needs"]), "release");
+    let needs: Vec<&str> = at(job, &["needs"])
+        .as_sequence()
+        .expect("needs is a list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(needs, ["release", "resolve"]);
+    assert_eq!(
+        text(job, &["runs-on"]),
+        "${{ needs.resolve.outputs.runner }}"
+    );
     assert_eq!(
         text(job, &["if"]),
         "needs.release.outputs.bumped == 'true'"
