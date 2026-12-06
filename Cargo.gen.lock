@@ -2,7 +2,7 @@
   "schema_version": 2,
   "cargo_lock_sha256": "e10f0e6089976bd7f4f5e65e70ed7c28f71028504c46c69264c84f4b491d23be",
   "manifest_sha256": {
-    "Cargo.toml": "00b4db8df7f323fdecc5fce5e5e73fee5f98ea2616b1fc8fa9365aaef17aed1e",
+    "Cargo.toml": "58bc901b1869966cdc2a53dbf4aa7e4e8b1c2c41013512f144f50af78d6122c3",
     "canteiro-types/Cargo.toml": "3f31c292168dfe7740c65e6d85578eee824486c16cba92499b2587df50e58f83",
     "sui-bigorna/Cargo.toml": "271fc14c6a889aa1386124ef2ed91bee58f437241fd91d1f2da549c496112270",
     "sui-build/Cargo.toml": "63f98a711a30860a5da80e706134dce35665306602ab8511ab538889c0db4123",
