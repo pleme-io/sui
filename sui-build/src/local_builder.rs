@@ -2275,7 +2275,7 @@ mod tests {
             .with_max_jobs(jobs);
         let dir = tmp.path().display().to_string();
         let script = |me: &str, other: &str, out: &str| {
-            format!("echo > {dir}/{me}.started; /bin/sleep 1; if [ -e {dir}/{other}.started ] && [ ! -e {dir}/{other}.done ]; then echo > {dir}/overlap; fi; echo > {dir}/{me}.done; echo hi > {out}")
+            format!("echo > {dir}/{me}.started; i=0; while [ ! -e {dir}/{other}.started ] && [ $i -lt 1000000 ]; do i=$((i+1)); done; if [ -e {dir}/{other}.started ] && [ ! -e {dir}/{other}.done ]; then echo > {dir}/overlap; fi; echo > {dir}/{me}.done; echo hi > {out}")
         };
         let (out_a, out_b) = (tmp.path().join("a"), tmp.path().join("b"));
         let (a, b) = (script("a", "b", out_a.to_str().unwrap()), script("b", "a", out_b.to_str().unwrap()));
