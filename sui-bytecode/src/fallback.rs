@@ -190,9 +190,9 @@ mod tests {
     fn counting_happens_whether_or_not_strict_is_on() {
         // The count is the instrument; the latch only decides whether crossing
         // is fatal. A caller reading counts must work with strict off.
-        let before = count(Layer::Builtin);
-        let _ = record(Layer::Builtin, "probe");
-        assert_eq!(count(Layer::Builtin), before + 1);
+        let before = count(Layer::WholeExpression);
+        let _ = record(Layer::WholeExpression, "probe");
+        assert_eq!(count(Layer::WholeExpression), before + 1);
     }
 
     #[test]
