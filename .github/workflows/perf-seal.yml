@@ -29,8 +29,8 @@
 # `--bin sui` was right and `-p sui` was wrong — a half-rename that reads
 # correctly at a glance.
 #
-# Now a declared pipeline over `cargo-run-bin`, which is where that build+run
-# shape belongs; four workflows in this repo share it.
+# The binary comes from `nix build .#sui`, as in parity.yml: a self-hosted runner
+# refuses `cargo`.
 name: perf-seal
 
 on:
@@ -41,11 +41,22 @@ on:
   workflow_dispatch:
 
 jobs:
+  resolve:
+    uses: pleme-io/substrate/.github/workflows/runner-resolve.yml@main
+
   perf-seal:
-    uses: pleme-io/substrate/.github/workflows/action-pipeline.yml@main
-    with:
-      pipeline: |
-        (defpipeline perf-seal
-          (step cargo-run-bin :package "pleme-io-sui" :bin "sui" :args "perf-seal")
-        )
-    secrets: inherit
+    needs: resolve
+    runs-on: ${{ needs.resolve.outputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: nix build .#sui
+        id: sui
+        uses: pleme-io/actions/nix-build@main
+        with:
+          flake-ref: .#sui
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run the perf seal
+        env:
+          SUI: ${{ steps.sui.outputs.out-path }}
+        run: |
+          "$SUI/bin/sui" perf-seal
