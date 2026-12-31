@@ -794,6 +794,105 @@ mod tests {
         assert_eq!(body, nar_data);
     }
 
+    #[test]
+    fn a_range_is_read_as_rfc_9110_writes_it() {
+        let within = |said: &str, len| parse_range(said).map(|r| r.within(len));
+        assert_eq!(within("bytes=0-0", 10), Some(Some(0..1)));
+        assert_eq!(within("bytes=2-4", 10), Some(Some(2..5)));
+        assert_eq!(within("bytes=4-", 10), Some(Some(4..10)));
+        assert_eq!(within("bytes=4-99", 10), Some(Some(4..10)));
+        assert_eq!(within("bytes=-3", 10), Some(Some(7..10)));
+        assert_eq!(within("bytes=-99", 10), Some(Some(0..10)));
+        assert_eq!(within("bytes=10-", 10), Some(None));
+        assert_eq!(within("bytes=-0", 10), Some(None));
+        let end = u64::MAX.to_string();
+        assert_eq!(within(&["bytes=0-", &end].concat(), 10), Some(Some(0..10)));
+        for said in ["", "bytes=", "bytes=-", "bytes=4-2", "bytes=a-b", "bytes=0-1,3-4", "lines=0-1"] {
+            assert_eq!(parse_range(said), None, "{said}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_stream_holds_the_same_bytes_at_every_chunk_size() {
+        use futures::{StreamExt, TryStreamExt};
+        let all: Vec<u8> = (0..100u8).collect();
+        for size in [1, 3, 7, 50, 100, 200] {
+            for part in [0..1, 0..100, 6..8, 49..51, 99..100, 13..77] {
+                let chunks: Vec<_> =
+                    all.chunks(size).map(|c| Ok(bytes::Bytes::copy_from_slice(c))).collect();
+                let stream: sui_castore::NarStream = futures::stream::iter(chunks).boxed();
+                let got: Vec<bytes::Bytes> = cut(stream, part.clone()).try_collect().await.unwrap();
+                assert!(got.iter().all(|c| !c.is_empty()));
+                let want = &all[part.start as usize..part.end as usize];
+                assert_eq!(got.concat(), want, "{size} {part:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_range_of_an_advertised_nar_is_answered_with_that_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let e = entry("00000000000000000000000000000000", &[]);
+        let text = upload_nar(&app, &e).await;
+        let put = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!("/{}.narinfo", e.key))
+            .body(Body::from(text))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(put).await.unwrap().status(), StatusCode::OK);
+        let get = |url: String, headers: Vec<(&'static str, String)>| {
+            let mut req = axum::http::Request::builder().uri(url);
+            for (name, value) in headers {
+                req = req.header(name, value);
+            }
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        let url = format!("/{}", e.url);
+        let len = e.nar_file.len();
+
+        let part = get(url.clone(), vec![("range", "bytes=5-14".to_owned())]).await.unwrap();
+        assert_eq!(part.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(part.headers()["content-range"], format!("bytes 5-14/{len}"));
+        assert_eq!(part.headers()["content-length"], "10");
+        assert_eq!(body_bytes(part).await, e.nar_file[5..15]);
+
+        let rest = get(url.clone(), vec![("range", "bytes=5-".to_owned())]).await.unwrap();
+        assert_eq!(rest.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body_bytes(rest).await, e.nar_file[5..]);
+
+        let past = get(url.clone(), vec![("range", format!("bytes={len}-"))]).await.unwrap();
+        assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(past.headers()["content-range"], format!("bytes */{len}"));
+
+        for headers in [
+            vec![],
+            vec![("range", "bytes=0-1,3-4".to_owned())],
+            vec![("range", "bytes=0-1".to_owned()), ("if-range", "x".to_owned())],
+        ] {
+            let whole = get(url.clone(), headers).await.unwrap();
+            assert_eq!(whole.status(), StatusCode::OK);
+            assert_eq!(whole.headers()["accept-ranges"], "bytes");
+            assert_eq!(body_bytes(whole).await, e.nar_file);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_range_of_a_nar_nobody_advertises_gets_the_whole_nar() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let e = entry("00000000000000000000000000000000", &[]);
+        upload_nar(&app, &e).await;
+        let req = axum::http::Request::builder()
+            .uri(format!("/{}", e.url))
+            .header("range", "bytes=0-1")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_bytes(resp).await, e.nar_file);
+    }
+
     /// A zero-length stored narinfo must read as a MISS, not as a 200.
     ///
     /// This is the exact production poison: the durable tier held two
