@@ -386,7 +386,83 @@ fn nar_content_type(path: &str) -> &'static str {
     }
 }
 
-/// `GET /nar/{path}` — **streams** a compressed NAR blob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskedRange {
+    From { first: u64, last: Option<u64> },
+    Last(u64),
+}
+
+impl AskedRange {
+    fn within(self, len: u64) -> Option<std::ops::Range<u64>> {
+        let part = match self {
+            Self::From { first, last } => first..last.map_or(len, |l| l.saturating_add(1).min(len)),
+            Self::Last(n) => len.saturating_sub(n)..len,
+        };
+        (part.start < part.end).then_some(part)
+    }
+}
+
+fn parse_range(said: &str) -> Option<AskedRange> {
+    let (first, last) = said.trim().strip_prefix("bytes=")?.split_once('-')?;
+    match (first.trim(), last.trim()) {
+        ("", "") => None,
+        ("", n) => n.parse().ok().map(AskedRange::Last),
+        (f, "") => Some(AskedRange::From { first: f.parse().ok()?, last: None }),
+        (f, l) => {
+            let (first, last) = (f.parse().ok()?, l.parse().ok()?);
+            (first <= last).then_some(AskedRange::From { first, last: Some(last) })
+        }
+    }
+}
+
+fn asked_range(headers: &HeaderMap) -> Option<AskedRange> {
+    if headers.contains_key("if-range") {
+        return None;
+    }
+    parse_range(headers.get("range")?.to_str().ok()?)
+}
+
+async fn nar_len(storage: &dyn StorageBackend, nar_path: &str) -> Option<u64> {
+    for hash in storage.nar_ref_index().referrers(nar_path).await.ok()? {
+        if let Ok(Some(text)) = storage.get_narinfo(&hash).await
+            && let Ok(info) = NarInfo::parse(&text)
+            && info.url == nar_path
+            && info.file_size > 0
+        {
+            return Some(info.file_size);
+        }
+    }
+    None
+}
+
+fn cut(stream: sui_castore::NarStream, part: std::ops::Range<u64>) -> sui_castore::NarStream {
+    use futures::StreamExt;
+    let end = part.end;
+    stream
+        .scan(0u64, move |at, chunk| {
+            let out = match chunk {
+                Err(e) => Some(Err(e)),
+                Ok(_) if *at >= end => None,
+                Ok(bytes) => {
+                    let len = bytes.len() as u64;
+                    let from = part.start.saturating_sub(*at).min(len);
+                    let to = (end - *at).min(len);
+                    *at += len;
+                    Some(Ok(bytes.slice(from as usize..to.max(from) as usize)))
+                }
+            };
+            futures::future::ready(out)
+        })
+        .filter(|chunk| futures::future::ready(!matches!(chunk, Ok(b) if b.is_empty())))
+        .boxed()
+}
+
+/// `GET /nar/{path}` — **streams** a compressed NAR blob, or the one byte
+/// range a client asked for, so a download that was cut off goes on.
+///
+/// A range needs the length of the blob, which the narinfo that advertises it
+/// declares. A blob nobody advertises, several ranges in one request, or an
+/// `If-Range` gets the whole blob with 200, as RFC 9110 allows.
 ///
 /// The body is wired straight from the backend's chunk stream to the socket, so
 /// serving a 2 GiB NAR costs this process one chunk, not 2 GiB. It used to
@@ -397,13 +473,36 @@ fn nar_content_type(path: &str) -> &'static str {
 /// a truncated response, which Nix rejects on the NarHash it already has from
 /// the narinfo — a loud client-side failure, not a silent bad substitution. A
 /// fault *before* the first byte still degrades to a miss exactly as before.
-async fn get_nar(State(state): State<AppState>, Path(path): Path<String>) -> impl IntoResponse {
+async fn get_nar(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    asked: HeaderMap,
+) -> impl IntoResponse {
     let nar_path = format!("nar/{path}");
+    let span = match asked_range(&asked) {
+        Some(range) => nar_len(state.storage.as_ref(), &nar_path)
+            .await
+            .map(|len| (range.within(len), len)),
+        None => None,
+    };
+    if let Some((None, len)) = span {
+        let whole = [("content-range", ["bytes */", &len.to_string()].concat())];
+        return (StatusCode::RANGE_NOT_SATISFIABLE, whole).into_response();
+    }
     match state.storage.get_nar_stream(&nar_path).await {
         Ok(Some(stream)) => {
             let mut headers = HeaderMap::new();
             headers.insert("content-type", nar_content_type(&path).parse().unwrap());
-            (StatusCode::OK, headers, Body::from_stream(stream)).into_response()
+            headers.insert("accept-ranges", axum::http::HeaderValue::from_static("bytes"));
+            match span {
+                Some((Some(part), len)) => {
+                    let said = ["bytes ", &part.start.to_string(), "-", &(part.end - 1).to_string(), "/", &len.to_string()].concat();
+                    headers.insert("content-range", said.parse().unwrap());
+                    headers.insert("content-length", (part.end - part.start).into());
+                    (StatusCode::PARTIAL_CONTENT, headers, Body::from_stream(cut(stream, part))).into_response()
+                }
+                _ => (StatusCode::OK, headers, Body::from_stream(stream)).into_response(),
+            }
         }
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         // Same rule as `get_narinfo`: an unanswerable read is a miss, not a
