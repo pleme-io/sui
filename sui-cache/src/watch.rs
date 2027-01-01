@@ -271,6 +271,16 @@ impl Selection {
     }
 }
 
+/// The next `n` of `all` after `after`, and where the pass after this one
+/// resumes: `None` once the end is reached, so the round begins again.
+#[must_use]
+pub fn next_slice(all: &BTreeSet<&String>, after: Option<&str>, n: usize) -> (Vec<String>, Option<String>) {
+    let mut rest = all.iter().skip_while(|h| after.is_some_and(|a| h.as_str() <= a));
+    let slice: Vec<String> = rest.by_ref().take(n.max(1)).map(|h| (*h).clone()).collect();
+    let resume = rest.next().and_then(|_| slice.last().cloned());
+    (slice, resume)
+}
+
 pub async fn enforce_bound(
     storage: &crate::LocalStorage,
     max_bytes: std::num::NonZeroU64,
@@ -326,6 +336,8 @@ pub struct Watcher {
     published: Published,
     refused: Refused,
     evicted: HashSet<String>,
+    recheck_per_pass: usize,
+    rechecked_to: Option<String>,
 }
 
 impl Watcher {
@@ -343,6 +355,8 @@ impl Watcher {
             published: Published::default(),
             refused: Refused::with_cap(config.max_held),
             evicted: HashSet::new(),
+            recheck_per_pass: config.recheck_per_pass,
+            rechecked_to: None,
         })
     }
 
@@ -368,16 +382,11 @@ impl Watcher {
         let cached: HashSet<String> = storage.list_narinfos().await.unwrap_or_default().into_iter().collect();
         self.published.refresh(storage, &cached).await;
 
-        let keys: Vec<String> = self
-            .published
-            .digests
-            .keys()
-            .chain(self.refused.keys())
-            .chain(self.evicted.iter())
-            .cloned()
-            .collect::<BTreeSet<String>>()
-            .into_iter()
-            .collect();
+        let settled: BTreeSet<&String> = self.published.digests.keys().chain(self.evicted.iter()).collect();
+        let (slice, rechecked_to) = next_slice(&settled, self.rechecked_to.as_deref(), self.recheck_per_pass);
+        let keys: Vec<String> =
+            slice.into_iter().chain(self.refused.keys().cloned()).collect::<BTreeSet<String>>().into_iter().collect();
+        self.rechecked_to = rechecked_to;
         let mut stale: BTreeMap<String, String> = BTreeMap::new();
         let mut unread = 0;
         for chunk in keys.chunks(RECORD_CHUNK) {
@@ -595,6 +604,26 @@ mod tests {
     /// The cid receipt: the cache published rust-stable with no references;
     /// its local record was then repaired. The cached entry is stale and is
     /// re-captured, even though it is cached and in the baseline.
+    #[test]
+    fn every_settled_path_is_rechecked_within_one_round_and_no_pass_reads_them_all() {
+        let names: Vec<String> = (0..10).map(|i| format!("h{i}")).collect();
+        let all: BTreeSet<&String> = names.iter().collect();
+        let (mut at, mut seen, mut sizes) = (None, Vec::new(), Vec::new());
+        loop {
+            let (slice, resume) = next_slice(&all, at.as_deref(), 4);
+            sizes.push(slice.len());
+            seen.extend(slice);
+            at = resume;
+            if at.is_none() {
+                break;
+            }
+        }
+        assert_eq!(sizes, [4, 4, 2]);
+        assert_eq!(seen, names);
+        assert_eq!(next_slice(&all, Some("zz"), 4), (Vec::new(), None));
+        assert_eq!(next_slice(&all, None, 10), (names.clone(), None));
+    }
+
     #[test]
     fn a_cached_path_whose_local_record_changed_is_recaptured() {
         let tool = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2".to_string();

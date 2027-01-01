@@ -116,11 +116,12 @@ impl Default for PushConfig {
 pub struct WatchConfig {
     pub capture_derivations: bool,
     pub max_held: usize,
+    pub recheck_per_pass: usize,
 }
 
 impl Default for WatchConfig {
     fn default() -> Self {
-        Self { capture_derivations: false, max_held: 4096 }
+        Self { capture_derivations: false, max_held: 4096, recheck_per_pass: 4096 }
     }
 }
 
@@ -263,7 +264,7 @@ mod tests {
             upload_keys: vec!["ci-1:AAAA".to_string()],
             sign_unauthenticated_uploads: false,
             max_size_bytes: std::num::NonZeroU64::new(1024),
-            watch: WatchConfig { capture_derivations: true, max_held: 7 },
+            watch: WatchConfig { capture_derivations: true, max_held: 7, recheck_per_pass: 9 },
             push: PushConfig { presence_concurrency: std::num::NonZeroUsize::new(5).unwrap() },
         };
         let json = serde_json::to_string_pretty(&config).unwrap();
