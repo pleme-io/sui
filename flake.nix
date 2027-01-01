@@ -119,6 +119,12 @@
         }];
       }).checks.${sys}.tests;
 
+      cacheWatchTests = sys: (substrate.rust.workspace {
+        src = ./.;
+        member = "pleme-io-sui";
+        tests.cargo.runs = [{ args = [ "-p" "sui-cache" "--lib" "--test" "watch_memory_bound" ]; }];
+      }).checks.${sys}.tests;
+
       asNixNames = [
         "nix"
         "nix-build"
@@ -159,6 +165,7 @@
         (acc: sys: acc // {
           ${sys} = (acc.${sys} or { }) // {
             github-transport = githubTransportTests sys;
+            cache-watch = cacheWatchTests sys;
           };
         })
         (builtins.foldl'
